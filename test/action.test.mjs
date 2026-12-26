@@ -1037,6 +1037,9 @@ test('Static and governance invariants: pure node20 zero-shell, zero console.log
   assert.match(readme, /lhphong09t2\/spectrace-github-action@v1/);
   assert.match(readme, /Pre-Submission Preview; not yet listed on Atlassian Marketplace/);
   assert.match(pkgJson.repository.url, /github\.com\/lhphong09t2\/spectrace-github-action/);
+  const licenseTxt = fs.readFileSync(path.join(PKG_ROOT, 'LICENSE'), 'utf8');
+  assert.ok(licenseTxt.startsWith('MIT License\n\nCopyright (c) 2026 RevClamp'));
+  assert.equal(/Commercial Terms/i.test(licenseTxt), false, 'LICENSE must stay standalone SPDX MIT');
 
   const libFiles = fs.readdirSync(path.join(PKG_ROOT, 'lib')).map((f) => path.join(PKG_ROOT, 'lib', f));
   const distFiles = [path.join(PKG_ROOT, 'dist/index.mjs')];
@@ -1050,9 +1053,11 @@ test('Static and governance invariants: pure node20 zero-shell, zero console.log
     assert.equal(/localeCompare/.test(content), false, `localeCompare forbidden in ${f}`);
   }
 
-  // Pure 7-bit ASCII and zero forbidden claim tokens across package files
-  const forbiddenRe = new RegExp(
+  // Pure 7-bit ASCII and zero forbidden legacy/retired tokens across package files
+  const retiredBrandRe = new RegExp(
     [
+      ['Cert', 'Lens'].join(''),
+      ['Flow', 'Bench\\s+Lab'].join(''),
       ['Runs\\s+on\\s+', 'Atlassian'].join(''),
       ['SOC\\s*2\\s+', 'certified'].join(''),
       ['github\\.com/', 'revclamp'].join(''),
@@ -1065,6 +1070,7 @@ test('Static and governance invariants: pure node20 zero-shell, zero console.log
   const allFiles = [
     path.join(PKG_ROOT, 'package.json'),
     path.join(PKG_ROOT, 'LICENSE'),
+    path.join(PKG_ROOT, 'COMMERCIAL.md'),
     path.join(PKG_ROOT, 'action.yml'),
     path.join(PKG_ROOT, 'README.md'),
     path.join(PKG_ROOT, 'SECURITY.md'),
@@ -1075,6 +1081,6 @@ test('Static and governance invariants: pure node20 zero-shell, zero console.log
   for (const f of allFiles) {
     const raw = fs.readFileSync(f, 'utf8');
     assert.equal(/[^\x00-\x7f]/.test(raw), false, `Non-ASCII byte found in ${f}`);
-    assert.equal(forbiddenRe.test(raw), false, `Forbidden token found in ${f}`);
+    assert.equal(retiredBrandRe.test(raw), false, `Forbidden token found in ${f}`);
   }
 });

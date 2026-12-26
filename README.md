@@ -150,4 +150,12 @@ npm test
 
 - **RevClamp SpecTrace for Confluence & Jira:** Pre-Submission Preview; not yet listed on Atlassian Marketplace.
 - **RevClamp AuditPack: Excel & PDF Export for Jira (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/186366063](https://marketplace.atlassian.com/apps/186366063/revclamp-auditpack-excel-pdf-export-for-jira)
+- **CordonKey for Jira (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/686752692](https://marketplace.atlassian.com/apps/686752692/cordonkey-pii-secret-scanner-for-jira)
+- **CordonKey for Confluence (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/469451228](https://marketplace.atlassian.com/apps/469451228/cordonkey-pii-secret-scanner-for-confluence)
+- **CertClave IDE for JetBrains:** [plugins.jetbrains.com/plugin/37672](https://plugins.jetbrains.com/plugin/37672)
+- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/)
 - **All Live RevClamp Apps:** [revclamp.com/apps](https://revclamp.com/apps)
+
+## License
+
+Standalone SPDX `MIT` License -- see [`LICENSE`](./LICENSE). Optional offline air-gapped Team/Enterprise `.lic` terms are documented separately in [`COMMERCIAL.md`](./COMMERCIAL.md).
