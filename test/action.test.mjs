@@ -24,6 +24,7 @@ import {
 import {
   buildTraceabilityMatrix,
   formatOwaspCsv,
+  formatSarif,
   neutralizeOwaspCsvCell,
 } from '../lib/rtm_engine.mjs';
 import {
@@ -1083,4 +1084,48 @@ test('Static and governance invariants: pure node20 zero-shell, zero console.log
     assert.equal(/[^\x00-\x7f]/.test(raw), false, `Non-ASCII byte found in ${f}`);
     assert.equal(retiredBrandRe.test(raw), false, `Forbidden token found in ${f}`);
   }
+});
+
+test('formatSarif scrubs secrets, handles 100 KB unclosed PEM in <50ms, and normalizes traversal URIs', () => {
+  const attTok = ['AT', 'ATT3x'].join('') + 'AbCdEfGhIjKlMnOpQrStUvWx';
+  const ghpTok = ['gh', 'p'].join('') + '_' + 'B'.repeat(32);
+  const awsTok = ['AK', 'IA'].join('') + '1234567890ABCDEF';
+  const stripeTok = ['sk_', 'live_'].join('') + 'C'.repeat(24);
+  const bearerSecret = 'dT9aB2cE4fG6hJ8kM1nP3qR5sU7v';
+  const bearerTok = 'Bearer ' + bearerSecret;
+  const pemHdr = ['-----', 'BEGIN ', 'RSA PRIVATE ', 'KEY-----'].join('');
+  const pemBody = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz+/\n'.repeat(1650);
+  const tailMarker = pemBody.slice(-48, -1);
+
+  const t0 = performance.now();
+  const raw = formatSarif({
+    violations: [
+      {
+        ruleId: 'ST-001',
+        control: 'RTM',
+        target: awsTok,
+        file: '../../etc/passwd',
+        line: 3,
+        severity: 'error',
+        message: `${attTok} ${ghpTok} ${stripeTok} ${bearerTok}\n${pemHdr}\n${pemBody}`,
+      },
+      {
+        ruleId: 'ST-002',
+        control: 'RTM',
+        target: 'REQ-2',
+        file: 'C:\\specs\\..\\docs\\srs.md',
+        line: 9,
+        severity: 'warning',
+        message: 'Check spec link.',
+      },
+    ],
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `SARIF 100 KB unclosed PEM took ${elapsedMs.toFixed(2)}ms`);
+  for (const leaked of [attTok, ghpTok, awsTok, stripeTok, bearerSecret, pemHdr, tailMarker, '../', 'C:/']) {
+    assert.equal(raw.includes(leaked), false, `SARIF leaked ${leaked.slice(0, 12)}`);
+  }
+  const sarif = JSON.parse(raw);
+  const uris = sarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
+  assert.deepEqual(uris, ['etc/passwd', 'specs/docs/srs.md']);
 });
