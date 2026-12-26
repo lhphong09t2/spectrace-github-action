@@ -1,0 +1,36 @@
+{
+  "name": "@revclamp/spectrace-github-action",
+  "version": "1.0.0",
+  "description": "Zero-egress GitHub Action for deterministic Requirements Traceability Matrix (RTM), Forward/Verification coverage, SHA-256 spec-drift detection, and regulated CI gates.",
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "license": "MIT",
+  "homepage": "https://revclamp.com/apps",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lhphong09t2/spectrace-github-action.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lhphong09t2/spectrace-github-action/issues"
+  },
+  "keywords": [
+    "github-action",
+    "spectrace",
+    "requirements-traceability",
+    "rtm",
+    "spec-drift",
+    "iec-62304",
+    "fda-21cfr11",
+    "iso-26262",
+    "soc2",
+    "sarif",
+    "zero-egress"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {}
+}

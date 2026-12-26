@@ -1,0 +1,145 @@
+name: 'RevClamp SpecTrace CI Gate'
+author: 'RevClamp'
+description: 'Zero-egress Requirements Traceability Matrix (RTM), coverage, orphan-link, and SHA-256 spec-drift CI gate.'
+branding:
+  icon: 'git-pull-request'
+  color: 'blue'
+
+inputs:
+  spec-path:
+    description: 'Specification file or directory (.md, .json, .yaml, .yml, .csv) containing requirement definitions (REQ-001, SPEC-12, SRS-104, USER-10, FDA-21CFR-820, ISO-13485).'
+    required: true
+  src-path:
+    description: 'Optional source code file or directory scanned for forward implementation links (@req REQ-001 or REQ-001).'
+    required: false
+    default: ''
+  tests-path:
+    description: 'Optional test file or directory scanned for verification links (@req REQ-001 or REQ-001).'
+    required: false
+    default: ''
+  glob:
+    description: 'Optional comma-separated linear glob filter for scanned files (for example "**/*.ts,**/*.md").'
+    required: false
+    default: ''
+  max-files:
+    description: 'Maximum files scanned across spec, source, and test paths (1..5000). Omit to default to 50 in Free tier, 2500 in Team, or 5000 in Enterprise.'
+    required: false
+    default: ''
+  max-file-bytes:
+    description: 'Per-file byte limit in bytes (default 2097152 = 2 MiB, hard cap 10485760 = 10 MiB, fail-closed).'
+    required: false
+    default: '2097152'
+  req-id-pattern:
+    description: 'Optional custom requirement ID regex pattern (requires Team or Enterprise offline .lic; statically ReDoS-guarded).'
+    required: false
+    default: ''
+  commits-file:
+    description: 'Optional JSON file containing commits [{ sha, message, author }] for commit traceability and zero-echo secret scanning.'
+    required: false
+    default: ''
+  pr-metadata-file:
+    description: 'Optional JSON file containing PR metadata { number, title, body, author } for PR traceability and zero-echo secret scanning.'
+    required: false
+    default: ''
+  baseline-rtm:
+    description: 'Optional prior canonical rtm.json baseline to detect SHA-256 spec drift (ST-005).'
+    required: false
+    default: ''
+  require-code-link:
+    description: 'Enforce forward implementation link for every requirement (ST-002, true or false).'
+    required: false
+    default: 'false'
+  require-test-link:
+    description: 'Enforce test verification link for every requirement (ST-003, true or false).'
+    required: false
+    default: 'true'
+  fail-on-orphan:
+    description: 'Flag orphan requirement IDs referenced in code or tests that do not exist in spec-path (ST-004, true or false).'
+    required: false
+    default: 'true'
+  fail-on-policy:
+    description: 'Exit non-zero when RTM compliance gate violations occur (true or false).'
+    required: false
+    default: 'true'
+  rtm-out:
+    description: 'Optional output path for canonical UTF-16-sorted rtm.json with deterministic matrix_sha256.'
+    required: false
+    default: ''
+  markdown-out:
+    description: 'Optional output path for zero-echo Markdown Traceability Matrix pack.'
+    required: false
+    default: ''
+  csv-out:
+    description: 'Optional output path for OWASP formula-safe CSV traceability matrix (UTF-8 BOM + CRLF).'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Optional output path for zero-echo SARIF v2.1.0 report (GitHub Code Scanning).'
+    required: false
+    default: ''
+  policy-file:
+    description: 'Optional org SHA-256 waiver/policy JSON file (requires Team or Enterprise offline .lic).'
+    required: false
+    default: ''
+  signing-key-file:
+    description: 'Optional Pro org Ed25519 private key file to sign canonical RTM (requires Pro offline .lic; never logged).'
+    required: false
+    default: ''
+  write-summary:
+    description: 'Write HTML-escaped zero-echo RTM summary to GITHUB_STEP_SUMMARY (<= 1 MiB cap).'
+    required: false
+    default: 'true'
+  license-key:
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team or Enterprise fleet runs (or pass via REVCLAVE_LICENSE_KEY / SPECTRACE_LICENSE_JSON; masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+  license-file:
+    description: 'Optional path to offline Ed25519 .lic file (Team or Enterprise; strictly inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    required: false
+    default: ''
+  fetch-pr-metadata:
+    description: 'Opt-in GitHub API fetch of PR metadata. Default false guarantees 0 bytes outbound network egress.'
+    required: false
+    default: 'false'
+  post-pr-comment:
+    description: 'Opt-in sticky zero-echo PR traceability comment (<= 64 KiB). Default false guarantees 0 bytes outbound network egress.'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used ONLY when fetch-pr-metadata or post-pr-comment is true (masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+
+outputs:
+  passed:
+    description: 'true when zero blocking ST-001..ST-007 policy gate violations occurred; otherwise false.'
+  exit-code:
+    description: 'Deterministic gate exit code: 0 (PASS), 1 (POLICY VIOLATION), or 2 (SECURITY/INPUT/LICENSE/CAP ERROR).'
+  tier:
+    description: 'Active execution tier (free, team, or enterprise).'
+  requirement-count:
+    description: 'Number of unique requirements parsed from spec-path.'
+  forward-coverage-pct:
+    description: 'Percentage of requirements linked to source code (0.0..100.0).'
+  verification-coverage-pct:
+    description: 'Percentage of requirements linked to verification tests (0.0..100.0).'
+  orphan-count:
+    description: 'Number of orphan requirement ID references in source or tests missing from spec-path.'
+  drift-count:
+    description: 'Number of requirements whose body SHA-256 drifted or disappeared vs baseline-rtm.'
+  violation-count:
+    description: 'Number of blocking ST-001..ST-007 policy violations.'
+  matrix-sha256:
+    description: 'Deterministic 64-hex SHA-256 digest of the canonical sorted-key RTM JSON payload.'
+  rtm-out:
+    description: 'Written canonical JSON RTM path, if requested.'
+  markdown-out:
+    description: 'Written Markdown traceability matrix path, if requested.'
+  csv-out:
+    description: 'Written OWASP formula-safe CSV path, if requested.'
+  sarif-file:
+    description: 'Written SARIF v2.1.0 file path, if requested.'
+
+runs:
+  using: 'node20'
+  main: 'dist/index.mjs'
