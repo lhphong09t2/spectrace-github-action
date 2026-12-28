@@ -8,32 +8,43 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  buildSafeMarkdownReport,
+  collectAllowedRoots,
+  escapeHtmlMarkdown,
+  formatGithubOutputs,
   MAX_PR_COMMENT_BYTES,
   MAX_STEP_SUMMARY_BYTES,
   PR_COMMENT_MARKER,
-  buildSafeMarkdownReport,
-  collectAllowedRoots,
   runSpecTraceAction,
   validateGithubApiUrl,
 } from '../lib/action_runner.mjs';
 import {
   DEFAULT_PUBLIC_KEY_SPKI_B64,
+  loadAndVerifyLicenseFile,
   signOfflineLicense,
   verifyOfflineLicense,
 } from '../lib/license_engine.mjs';
 import {
   buildTraceabilityMatrix,
+  canonicalizeObject,
   formatOwaspCsv,
   formatSarif,
+  formatTerminal,
+  hasPathTraversalSegment,
   neutralizeOwaspCsvCell,
+  sanitizeSarifUri,
 } from '../lib/rtm_engine.mjs';
 import {
   buildDefaultReqIdRegex,
+  extractReferencesFromText,
   matchSimpleGlob,
+  parseSpecsFromText,
+  readBoundedRegularBytes,
   readRegularTextFileBounded,
+  scanRepositoryRtm,
   validateCustomReqIdRegex,
 } from '../lib/rtm_scanner.mjs';
-import { redactReleaseText, safeJsonParse } from '../lib/secret_redactor.mjs';
+import { isBinaryOrNonUtf8Buffer, redactReleaseText, safeJsonParse, toSafeString } from '../lib/secret_redactor.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = path.resolve(__dirname, '..');
@@ -1128,4 +1139,1057 @@ test('formatSarif scrubs secrets, handles 100 KB unclosed PEM in <50ms, and norm
   const sarif = JSON.parse(raw);
   const uris = sarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
   assert.deepEqual(uris, ['etc/passwd', 'specs/docs/srs.md']);
+});
+
+test('Adversarial hardening: anchor rejection, depth truncation fail-closed, malformed JSON spec notice, strict numeric and JSON schema validation, zero-width/orphan PEM redaction, and symlink env-file refusal', async () => {
+  const fx = makeFixture();
+  try {
+    const now = new Date('2026-12-25T14:00:00Z');
+
+    // 1. Unescaped ^ and $ line anchors rejected in custom req-id-pattern (character-class negation still allowed)
+    assert.equal(validateCustomReqIdRegex('^REQ-1$').ok, false);
+    assert.equal(validateCustomReqIdRegex('^REQ-\\d+').ok, false);
+    assert.equal(validateCustomReqIdRegex('REQ-\\d+$').ok, false);
+    assert.equal(validateCustomReqIdRegex('[^0-9]{2,4}-\\d{1,4}').ok, true);
+
+    // 2. Directory nesting past MAX_DIR_DEPTH (32) sets truncatedByDepth and fails closed with exit 2
+    const deepRoot = path.join(fx.workspaceDir, 'deep_st');
+    let cur = deepRoot;
+    fs.mkdirSync(cur);
+    for (let i = 0; i < 36; i += 1) {
+      cur = path.join(cur, `d${i}`);
+      fs.mkdirSync(cur);
+    }
+    fs.writeFileSync(path.join(cur, 'spec.md'), '### REQ-001: Deep spec\nMust pass.\n');
+    const deepScan = scanRepositoryRtm(
+      { spec: { resolved: deepRoot, relPrefix: 'deep_st' }, src: null, tests: null },
+      { maxFiles: 100 }
+    );
+    assert.equal(deepScan.truncated, true);
+    assert.equal(deepScan.truncatedByDepth, true);
+    assert.ok(deepScan.notices.some((n) => /maximum directory depth/i.test(n)));
+    const deepAction = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, 'INPUT_SPEC-PATH': 'deep_st' },
+    });
+    assert.equal(deepAction.exitCode, 2);
+    assert.match(deepAction.stderr, /maximum safe scan depth/i);
+
+    // 3. Malformed JSON spec emits an honest notice while parseSpecsFromText remains non-throwing
+    assert.doesNotThrow(() => parseSpecsFromText('{broken', 'broken.json', buildDefaultReqIdRegex()));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'docs/specs/broken.json'), '{not-valid-json');
+    const badJsonSpecRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+      },
+    });
+    assert.equal(badJsonSpecRes.exitCode, 2);
+    assert.match(badJsonSpecRes.stderr, /malformed JSON specification/i);
+    fs.unlinkSync(path.join(fx.workspaceDir, 'docs/specs/broken.json'));
+
+    // 4. Strict decimal numeric validation rejects scientific notation and floats
+    for (const badEnv of [
+      { 'INPUT_MAX-FILE-BYTES': '1e4' },
+      { 'INPUT_MAX-FILE-BYTES': '2048.0' },
+      { 'INPUT_MAX-FILES': '1e1' },
+      { 'INPUT_MAX-FILES': '5.0' },
+    ]) {
+      const r = await runSpecTraceAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          'INPUT_SPEC-PATH': 'docs/specs',
+          'INPUT_TESTS-PATH': 'test',
+          ...badEnv,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for ${JSON.stringify(badEnv)}`);
+    }
+
+    // 5. Strict JSON schema validation for commits-file, pr-metadata-file, policy-file, and baseline-rtm
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_commits_field.json'), JSON.stringify({ commits: 'nope' }));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_commits_item.json'), JSON.stringify([null]));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_pr_arr.json'), JSON.stringify(['bad']));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_pol.json'), JSON.stringify({ waivers: 'bad' }));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_base_null.json'), JSON.stringify({ requirements: [null] }));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_base_sha.json'), JSON.stringify({ requirements: [{ id: 'REQ-001', bodySha256: 'short' }] }));
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'bad_base_dup.json'),
+      JSON.stringify({
+        requirements: [
+          { id: 'REQ-001', bodySha256: '0'.repeat(64) },
+          { id: 'REQ-001', bodySha256: '1'.repeat(64) },
+        ],
+      })
+    );
+    for (const badCase of [
+      { 'INPUT_COMMITS-FILE': 'bad_commits_field.json' },
+      { 'INPUT_COMMITS-FILE': 'bad_commits_item.json' },
+      { 'INPUT_PR-METADATA-FILE': 'bad_pr_arr.json' },
+      { 'INPUT_BASELINE-RTM': 'bad_base_null.json' },
+      { 'INPUT_BASELINE-RTM': 'bad_base_sha.json' },
+      { 'INPUT_BASELINE-RTM': 'bad_base_dup.json' },
+    ]) {
+      const r = await runSpecTraceAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          'INPUT_SPEC-PATH': 'docs/specs',
+          'INPUT_TESTS-PATH': 'test',
+          ...badCase,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for ${JSON.stringify(badCase)}`);
+    }
+    const { publicKey, privateKey } = makeEd25519KeyPair();
+    const badPolRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      publicKey,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: JSON.stringify(makeSignedProLicense(privateKey)),
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_POLICY-FILE': 'bad_pol.json',
+      },
+    });
+    assert.equal(badPolRes.exitCode, 2);
+
+    // 6. Zero-width obfuscated tokens and orphan PEM END / Proc-Type markers redacted with zero echo
+    const zw = String.fromCharCode(0x200b);
+    const zwAws = ['AK', zw, 'IA', 'IOSFODNN7EXAMPLE'].join('');
+    const zwGh = ['gh', 'p_', String.fromCharCode(0xfeff), 'SpecTraceObfToken0123456789abcdefghij'].join('');
+    const orphanEnd = ['-----', 'END ', 'RSA ', 'PRIVATE ', 'KEY', '-----'].join('');
+    const procEnc = 'Proc-Type: 4,ENCRYPTED';
+    const obfRes = redactReleaseText(`k=${zwAws} t=${zwGh} ${orphanEnd} ${procEnc}`);
+    assert.ok(obfRes.redactionCount >= 4);
+    for (const rawSecret of [zwAws, zwGh, orphanEnd, procEnc]) {
+      assert.equal(obfRes.redactedText.includes(rawSecret), false);
+    }
+
+    // 7. Symlinked GITHUB_OUTPUT and GITHUB_STEP_SUMMARY fail closed without creating outside files
+    const outTarget = path.join(fx.outsideDir, 'st_out.txt');
+    const sumTarget = path.join(fx.outsideDir, 'st_sum.md');
+    const outLink = path.join(fx.tmp, 'st_out_link.txt');
+    const sumLink = path.join(fx.tmp, 'st_sum_link.md');
+    fs.symlinkSync(outTarget, outLink);
+    fs.symlinkSync(sumTarget, sumLink);
+    const symEnvRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_OUTPUT: outLink,
+        GITHUB_STEP_SUMMARY: sumLink,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+      },
+    });
+    assert.equal(symEnvRes.exitCode, 2);
+    assert.equal(fs.existsSync(outTarget), false);
+    assert.equal(fs.existsSync(sumTarget), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('ReDoS parity: 500k-space/star prioM/statM and 512 KiB KV/PEM/URL/SAS linear latency', () => {
+  const reqRe = buildDefaultReqIdRegex();
+
+  // 1. 500k spaces and 500k stars in Markdown heading body must never backtrack
+  const mdInputs = [
+    `### REQ-001: Linear Test\n${' '.repeat(500000)}Priority: High\n`,
+    `### REQ-001: Linear Test\n-${' '.repeat(500000)}${'*'.repeat(10)}:\n`,
+    `### REQ-001: Linear Test\n- ${'*'.repeat(500000)}\n`,
+    `### REQ-001: Linear Test\n${' '.repeat(500000)}Status: Draft\n`,
+    `### REQ-001: Linear Test\n- ${' '.repeat(500000)}Status: Draft\n`,
+    `### REQ-001: Linear Test\n**Priority:** High\n**Status:** Approved\n`,
+  ];
+  for (const md of mdInputs) {
+    const t0 = performance.now();
+    const parsed = parseSpecsFromText(md, 'specs/linear.md', reqRe);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 250, `Markdown spec parsing took ${ms.toFixed(1)}ms (>250ms)`);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].id, 'REQ-001');
+  }
+
+  // 2. 512 KiB KV, quoted KV, identifier flood, PEM, URL, and Azure SAS redaction stay strictly linear
+  const dash = '-----';
+  const bigPayloads = [
+    ['unquoted_kv', 'password=' + 'a'.repeat(512 * 1024)],
+    ['quoted_kv', '{"password":"' + 'b'.repeat(512 * 1024) + '"}'],
+    ['ident_flood', 'a_'.repeat(256 * 1024) + '='],
+    ['pem_repeat', `${dash}BEGIN AAAAA-AAAAA-AAAAA `.repeat(18000)],
+    ['url_colon_flood', 'https://' + 'a:'.repeat(250 * 1024) + '@host.example.com'],
+    ['sas_flood', 'sv=2022-11-02&' + 'x=1&'.repeat(120 * 1024) + 'sig=MyBigSasSecret99'],
+  ];
+  for (const [label, payload] of bigPayloads) {
+    const t0 = performance.now();
+    const res = redactReleaseText(payload);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 250, `redactReleaseText(${label}) took ${ms.toFixed(1)}ms (>250ms)`);
+    if (label === 'unquoted_kv') assert.equal(res.redactedText, 'password=[REDACTED_SECRET]');
+    if (label === 'quoted_kv') assert.equal(res.redactedText, '{"password":"[REDACTED_SECRET]"}');
+    if (label === 'sas_flood') assert.equal(res.redactedText.includes('MyBigSasSecret99'), false);
+  }
+});
+
+test('Redactor parity: quoted apostrophe, escapes, invisible/percent/unicode probes, lastIndexOf(@) URI, order-independent Azure SAS, and live-prefix placeholder refusal', () => {
+  // 1. Apostrophe inside double-quoted JSON secret, escaped quotes, unclosed quote, >256-char KV value
+  const apos = redactReleaseText('{"password":"my\'secret12345"}');
+  assert.equal(apos.redactionCount, 1);
+  assert.equal(apos.redactedText, '{"password":"[REDACTED_SECRET]"}');
+
+  const escQ = redactReleaseText('{"password":"my\\"secret12345"}');
+  assert.equal(escQ.redactionCount, 1);
+  assert.equal(escQ.redactedText, '{"password":"[REDACTED_SECRET]"}');
+
+  const unclosed = redactReleaseText('api_key="unclosedSecretVal999');
+  assert.equal(unclosed.redactionCount, 1);
+  assert.equal(unclosed.redactedText.includes('unclosedSecretVal999'), false);
+
+  const longSecret = 'Z'.repeat(400);
+  const longKv = redactReleaseText(`{"secret":"${longSecret}"}`);
+  assert.equal(longKv.redactedText.includes('ZZZZZZZZ'), false);
+  assert.equal(longKv.redactedText, '{"secret":"[REDACTED_SECRET]"}');
+
+  // 2. Invisible Unicode, 1-pass and 2-pass percent encoding, JSON \uXXXX escapes, and mixed escapes
+  const awsTok = ['AK', 'IA', 'IOSFODNN7EXAMPLE'].join('');
+  const ghTok = ['gh', 'p_', 'EncodedSecretToken1234567890abcd'].join('');
+  const pct1 = redactReleaseText(`tok=%41${awsTok.slice(1)}`);
+  assert.equal(pct1.redactionCount >= 1, true);
+  assert.equal(pct1.redactedText.includes(awsTok), false);
+  assert.equal(pct1.redactedText.includes(awsTok.slice(1)), false);
+
+  const pct2 = redactReleaseText('tok=AK%2549AIOSFODNN7EXAMPLE');
+  assert.equal(pct2.redactionCount >= 1, true);
+  assert.equal(pct2.redactedText.includes('AIOSFODNN7EXAMPLE'), false);
+
+  const uniEsc = redactReleaseText('\\u0041\\u004bIAIOSFODNN7EXAMPLE');
+  assert.equal(uniEsc.redactionCount >= 1, true);
+  assert.equal(uniEsc.redactedText.includes('IAIOSFODNN7EXAMPLE'), false);
+
+  const mixedEsc = redactReleaseText(`\\u0067hp%5F${ghTok.slice(4)}`);
+  assert.equal(mixedEsc.redactionCount >= 1, true);
+  assert.equal(mixedEsc.redactedText.includes(ghTok.slice(4)), false);
+
+  const cgjAws = `AK\u034FIA\u180EIOSFODNN7EXAMPLE`;
+  const cgjRes = redactReleaseText(cgjAws);
+  assert.equal(cgjRes.redactionCount >= 1, true);
+  assert.equal(cgjRes.redactedText.includes('IOSFODNN7EXAMPLE'), false);
+
+  // 3. lastIndexOf('@') URL parsing with '@' inside password
+  const urlAt = redactReleaseText('postgres://admin:p@ss@word@db.example.com:5432/app');
+  assert.equal(urlAt.redactionCount, 1);
+  assert.equal(urlAt.redactedText, 'postgres://admin:[REDACTED_SECRET]@db.example.com:5432/app');
+
+  // 4. Order-independent Azure SAS (sig first and sig last, URL and bare, header style)
+  for (const sas of [
+    'https://acct.blob.core.windows.net/c/f?sig=SasSigFirst123456&sv=2022-11-02&sr=b&sp=r',
+    'https://acct.blob.core.windows.net/c/f?sv=2022-11-02&sr=b&sp=r&sig=SasSigLast123456',
+    'sig=BareSigFirst123456&sv=2022-11-02&se=2027-01-01&sp=r',
+    'sv=2022-11-02&se=2027-01-01&sp=r&sig=BareSigLast123456',
+    'SharedAccessSignature sr=https://ns.example.com&sig=HdrSigSecret12345&se=1700000000&skn=root',
+  ]) {
+    const r = redactReleaseText(sas);
+    assert.equal(r.redactionCount >= 1, true, `Azure SAS must redact: ${sas}`);
+    assert.equal(r.redactedText.includes('12345'), false, `Azure SAS leaked in: ${r.redactedText}`);
+  }
+
+  // 5. Live-prefix secrets cannot hide behind placeholder prefixes, while plain placeholders remain exempt
+  const stripeLive = ['sk_', 'live_', 'AbCdEf12345678901234'].join('');
+  const fakeStripe = `password=FAKE${stripeLive}`;
+  assert.equal(redactReleaseText(fakeStripe).redactedText.includes(stripeLive), false);
+  const exampleGh = `token=EXAMPLE_${ghTok}`;
+  assert.equal(redactReleaseText(exampleGh).redactedText.includes(ghTok.slice(4)), false);
+  const nonePref = redactReleaseText('password=NONE_mysecretvalue99');
+  assert.equal(nonePref.redactedText, 'password=[REDACTED_SECRET]');
+  assert.equal(redactReleaseText('password=YOUR_API_KEY_HERE').redactionCount, 0);
+  assert.equal(redactReleaseText('token=EXAMPLE_TOKEN').redactionCount, 0);
+});
+
+test('Scanner, engine, and runner parity: invisible Unicode IDs, Object.create(null), symlinks/BOM/late-NUL, SARIF traversal, OWASP CSV/MD, and zero-echo error scrubbing', async () => {
+  const fx = makeFixture();
+  try {
+    const reqRe = buildDefaultReqIdRegex();
+    const zw = '\u200B';
+
+    // 1. Invisible Unicode stripping in Markdown, JSON, YAML, CSV, and code/test refs
+    const mdParsed = parseSpecsFromText(
+      `### REQ${zw}-001: Heading\n| REQ${zw}-002 | Table | Approved | High |\n- **REQ${zw}-003**: Bullet\n`,
+      'specs/inv.md',
+      reqRe
+    );
+    assert.deepEqual(mdParsed.map((r) => r.id), ['REQ-001', 'REQ-002', 'REQ-003']);
+
+    const jsonParsed = parseSpecsFromText(
+      JSON.stringify([{ id: `REQ${zw}-010`, title: 'JSON req' }, { id: { nested: 1 } }]),
+      'specs/inv.json',
+      reqRe
+    );
+    assert.deepEqual(jsonParsed.map((r) => r.id), ['REQ-010']);
+
+    const yamlParsed = parseSpecsFromText(
+      `- id: REQ${zw}-020\n  __proto__: polluted\n  title: YAML req\n`,
+      'specs/inv.yaml',
+      reqRe
+    );
+    assert.deepEqual(yamlParsed.map((r) => r.id), ['REQ-020']);
+    assert.equal(({}).polluted, undefined);
+
+    const csvParsed = parseSpecsFromText(
+      `REQ${zw}-ID,Summary\nREQ${zw}-030,CSV req\n`,
+      'specs/inv.csv',
+      reqRe
+    );
+    assert.deepEqual(csvParsed.map((r) => r.id), ['REQ-030']);
+
+    const refs = extractReferencesFromText(`// @req REQ${zw}-001\n`, 'src/a.js', reqRe);
+    assert.deepEqual(refs.map((r) => r.reqId), ['REQ-001']);
+
+    // Ignored dir with invisible Unicode skipped during discovery
+    const invGitDir = path.join(fx.workspaceDir, `docs/specs/.g${zw}it`);
+    fs.mkdirSync(invGitDir, { recursive: true });
+    fs.writeFileSync(path.join(invGitDir, 'ignored.md'), '### REQ-777: Ignored\n');
+    const scanInv = scanRepositoryRtm(
+      { spec: { resolved: path.join(fx.workspaceDir, 'docs/specs'), relPrefix: 'docs/specs' }, src: null, tests: null },
+      { maxFiles: 50 }
+    );
+    assert.equal(scanInv.ok, true);
+    assert.equal(scanInv.requirements.some((r) => r.id === 'REQ-777'), false);
+
+    // 2. Object.create(null) + dangerous-key stripping + JSON depth ceiling + toSafeString
+    const nullObj = safeJsonParse('{"ok":1,"__proto__":{"p":1},"constructor":{"c":1},"prototype":{"t":1},"sub":{"x":2}}');
+    assert.equal(Object.getPrototypeOf(nullObj), null);
+    assert.equal(Object.getPrototypeOf(nullObj.sub), null);
+    assert.equal('__proto__' in nullObj, false);
+    assert.equal('constructor' in nullObj, false);
+    assert.equal('prototype' in nullObj, false);
+    assert.equal(toSafeString(nullObj), '');
+    assert.throws(() => safeJsonParse('['.repeat(130) + ']'.repeat(130)), /nesting depth/i);
+
+    const canon = canonicalizeObject(JSON.parse('{"b":1,"__proto__":{"bad":1},"constructor":2,"prototype":3,"a":{"z":1}}'));
+    assert.equal(Object.getPrototypeOf(canon), null);
+    assert.equal(Object.getPrototypeOf(canon.a), null);
+    assert.deepEqual(Object.keys(canon), ['a', 'b']);
+    assert.throws(() => formatGithubOutputs(JSON.parse('{"__proto__":"bad"}')), /Invalid GITHUB_OUTPUT key/);
+
+    // 3. Symlink refusal, late-NUL, UTF-16/UTF-32 BOM, and invalid UTF-8 binary checks
+    const utf16Le = new Uint8Array([0xff, 0xfe, 0x41, 0x42]);
+    const utf16Be = new Uint8Array([0xfe, 0xff, 0x41, 0x42]);
+    const utf32Le = new Uint8Array([0xff, 0xfe, 0x00, 0x00]);
+    const utf32Be = new Uint8Array([0x00, 0x00, 0xfe, 0xff]);
+    const badUtf8 = new Uint8Array([0x80, 0x81, 0xff]);
+    for (const buf of [utf16Le, utf16Be, utf32Le, utf32Be, badUtf8]) {
+      assert.equal(isBinaryOrNonUtf8Buffer(buf), true);
+    }
+    const utf16File = path.join(fx.tmp, 'utf16.md');
+    fs.writeFileSync(utf16File, Buffer.from([0xff, 0xfe, 0x41, 0x42]));
+    const rdUtf16 = readRegularTextFileBounded(utf16File, 1024 * 1024);
+    assert.equal(rdUtf16.ok, true);
+    assert.equal(rdUtf16.skippedBinary, true);
+
+    const lateNulFile = path.join(fx.tmp, 'late_nul.txt');
+    fs.writeFileSync(lateNulFile, Buffer.concat([Buffer.alloc(4096, 0x41), Buffer.from([0x00])]));
+    const rdLate = readBoundedRegularBytes(lateNulFile, 1024 * 1024);
+    assert.equal(rdLate.ok, true);
+    assert.equal(rdLate.skippedBinary, true);
+
+    const symLicTarget = path.join(fx.tmp, 'real.lic');
+    const symLicLink = path.join(fx.tmp, 'link.lic');
+    fs.writeFileSync(symLicTarget, '{}');
+    fs.symlinkSync(symLicTarget, symLicLink);
+    assert.equal(loadAndVerifyLicenseFile(symLicLink).valid, false);
+    assert.equal(readRegularTextFileBounded(symLicLink, 65536).ok, false);
+
+    // 4. sanitizeSarifUri + hasPathTraversalSegment
+    const ghLeak = ['gh', 'p_', 'SarifPathSecretToken1234567890ab'].join('');
+    for (const badPath of [
+      '../etc/passwd',
+      'a/%2e%2e/b',
+      'a/%252e%252e/b',
+      'a%2fb',
+      'a%5cb',
+      'C:\\Windows\\system32',
+      'file:///etc/passwd',
+      '/etc/passwd',
+      `a/.${zw}./b`,
+      'a\0b',
+    ]) {
+      assert.equal(hasPathTraversalSegment(badPath), true, `Must block traversal: ${badPath}`);
+    }
+    assert.equal(hasPathTraversalSegment('docs/specs/core.md'), false);
+
+    const cleanSarifUri = sanitizeSarifUri(`file:///C:/a/%2e%2e/.${zw}./docs/${ghLeak}.md`);
+    assert.equal(cleanSarifUri.includes('..'), false);
+    assert.equal(cleanSarifUri.includes('file://'), false);
+    assert.equal(cleanSarifUri.includes('C:'), false);
+    assert.equal(cleanSarifUri.includes(ghLeak), false);
+    assert.equal(cleanSarifUri.startsWith('/'), false);
+
+    // 5. Expanded OWASP CSV triggers and \u2028/\u2029 Markdown normalization
+    for (const trig of ['\u22121+1', '\uFE621+1', '\uFE631+1', '\uFE661+1', '\uFE6Bfoo', '\u00AD=1', '\u034F+1', '\u180E-1', '\u200B@1', '  =1', '\u2028=1', '\u2029+1']) {
+      assert.equal(neutralizeOwaspCsvCell(trig).startsWith("'"), true, `Must neutralize CSV trigger: ${JSON.stringify(trig)}`);
+    }
+    assert.equal(escapeHtmlMarkdown('line1\u2028line2\u2029line3\u0085x'), 'line1 line2 line3x');
+    const mdReport = buildSafeMarkdownReport({
+      passed: true,
+      matrixSha256: 'a'.repeat(64),
+      summary: {
+        requirementCount: 1,
+        forwardCoveredCount: 1,
+        verifiedCount: 1,
+        forwardCoveragePct: 100,
+        verificationCoveragePct: 100,
+        orphanCount: 0,
+        driftedCount: 0,
+        violationCount: 0,
+        waivedCount: 0,
+      },
+      manifest: {
+        complianceStandards: 'IEC 62304',
+        requirements: [
+          {
+            id: 'REQ-001',
+            title: 'Alpha\u2028Beta\u2029Gamma',
+            priority: 'High',
+            codeLinks: [],
+            testLinks: [],
+            drifted: false,
+            bodySha256: 'a'.repeat(64),
+          },
+        ],
+        orphans: [],
+        violations: [],
+      },
+    });
+    assert.equal(mdReport.includes('\u2028'), false);
+    assert.equal(mdReport.includes('\u2029'), false);
+    assert.equal(mdReport.includes('Alpha Beta Gamma'), true);
+
+    // 6. validateGithubApiUrl double-encoding and invisible dot-dot; ::add-mask:: control byte refusal;
+    //    baseline REQ\u200B-001 duplicate rejection; zero-echo fetch error scrubbing; post-pr-comment=false zero egress
+    assert.equal(validateGithubApiUrl('https://api.github.com/v3/%252e%252e/admin').ok, false);
+    assert.equal(validateGithubApiUrl(`https://api.github.com/v3/.${zw}./admin`).ok, false);
+
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'dup_inv_base.json'),
+      JSON.stringify({
+        requirements: [
+          { id: `REQ${zw}-001`, bodySha256: '0'.repeat(64) },
+          { id: 'REQ-001', bodySha256: '1'.repeat(64) },
+        ],
+      })
+    );
+    const dupBaseRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_BASELINE-RTM': 'dup_inv_base.json',
+        'INPUT_GITHUB-TOKEN': 'bad\x00token12345',
+      },
+    });
+    assert.equal(dupBaseRes.exitCode, 2);
+    assert.match(dupBaseRes.stderr, /duplicate requirement id/i);
+    assert.equal(dupBaseRes.stdout.includes('::add-mask::bad\x00token12345'), false);
+
+    const errLeakTok = ['gh', 's_', 'FetchErrorSecretToken1234567890ab'].join('');
+    const fetchErrRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      fetchImpl: async () => {
+        throw new Error(`upstream failed with ${errLeakTok}`);
+      },
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'lhphong09t2/demo',
+        GITHUB_REF: 'refs/pull/9/merge',
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_POST-PR-COMMENT': 'false',
+        'INPUT_GITHUB-TOKEN': errLeakTok,
+      },
+    });
+    assert.equal(fetchErrRes.stdout.split('\n').filter((l) => !l.startsWith('::add-mask::')).join('\n').includes(errLeakTok), false);
+    assert.equal(fetchErrRes.stderr.includes(errLeakTok), false);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('Invalid clock and strict ISO timestamp fail closed; GitHub API enforces 2 MiB stream reads, opaqueredirect refusal, and upsert body cancel', async () => {
+  const fx = makeFixture();
+  try {
+    const invalidDate = new Date('invalid');
+    const validNow = new Date('2026-12-25T12:00:00Z');
+    const kp = crypto.generateKeyPairSync('ed25519');
+    const expiredLic = makeSignedProLicense(kp.privateKey, {
+      licenseId: 'lic-expired-clock',
+      issuedAt: '2025-01-01T00:00:00Z',
+      expiresAt: '2025-06-01T00:00:00Z',
+      graceDays: 0,
+    });
+    const rolloverLic = makeSignedProLicense(kp.privateKey, {
+      licenseId: 'lic-rollover',
+      issuedAt: '2026-01-01T00:00:00Z',
+      expiresAt: '2027-02-30T00:00:00Z',
+      graceDays: 0,
+    });
+    const noTzLic = makeSignedProLicense(kp.privateKey, {
+      licenseId: 'lic-no-tz',
+      issuedAt: '2026-01-01T00:00:00Z',
+      expiresAt: '2027-06-01T00:00:00',
+      graceDays: 0,
+    });
+
+    // 1. Invalid clock fails closed instead of passing expired license as VALID
+    const badClockLic = verifyOfflineLicense(expiredLic, {
+      nowDate: invalidDate,
+      publicKey: kp.publicKey,
+    });
+    assert.equal(badClockLic.valid, false);
+    assert.equal(badClockLic.status, 'INVALID_CLOCK');
+
+    // 2. Calendar-rollover and timezone-less ISO dates fail closed
+    assert.equal(verifyOfflineLicense(rolloverLic, { nowDate: validNow, publicKey: kp.publicKey }).status, 'INVALID_DATES');
+    assert.equal(verifyOfflineLicense(noTzLic, { nowDate: validNow, publicKey: kp.publicKey }).status, 'INVALID_DATES');
+
+    // 3. buildTraceabilityMatrix rejects invalid / rollover timestampUtc and handles epoch 0 without falling back to Date.now()
+    const baseMatrixInput = {
+      requirements: [{ id: 'REQ-001', title: 'Epoch req', body: 'Check clock', sourceFile: 'docs/specs/s.md', line: 1 }],
+      codeRefs: [],
+      testRefs: [],
+      requireCodeLink: false,
+      requireTestLink: true,
+      failOnOrphan: true,
+    };
+    assert.throws(
+      () => buildTraceabilityMatrix({ ...baseMatrixInput, timestampUtc: 'not-a-timestamp' }),
+      /Invalid evaluation clock timestamp/i
+    );
+    assert.throws(
+      () => buildTraceabilityMatrix({ ...baseMatrixInput, timestampUtc: '2026-02-30T00:00:00Z' }),
+      /Invalid evaluation clock timestamp/i
+    );
+
+    const epochWaived = buildTraceabilityMatrix({
+      ...baseMatrixInput,
+      timestampUtc: '1970-01-01T00:00:00Z',
+      hasProLicense: true,
+      proPolicy: {
+        waivers: [{ rule: 'ST-003', target: 'REQ-001', owner: 'qa', reason: 'epoch', expiresAt: '1970-01-01T00:00:01Z' }],
+      },
+    });
+    assert.equal(epochWaived.passed, true);
+    assert.equal(epochWaived.summary.waivedCount, 1);
+
+    for (const badExpiry of ['2027-02-30T00:00:00Z', '2027-12-01T00:00:00']) {
+      const rejectedWaiver = buildTraceabilityMatrix({
+        ...baseMatrixInput,
+        timestampUtc: '2026-12-25T12:00:00Z',
+        hasProLicense: true,
+        proPolicy: {
+          waivers: [{ rule: 'ST-003', target: 'REQ-001', owner: 'qa', reason: 'bad date', expiresAt: badExpiry }],
+        },
+      });
+      assert.equal(rejectedWaiver.passed, false, `Invalid waiver expiresAt must not waive: ${badExpiry}`);
+      assert.equal(rejectedWaiver.summary.waivedCount, 0);
+    }
+
+    // 4. Invalid Date in runSpecTraceAction fails closed with exit 2
+    const badClockRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: invalidDate,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, 'INPUT_SPEC-PATH': 'docs/specs' },
+    });
+    assert.equal(badClockRun.exitCode, 2);
+    assert.match(badClockRun.stderr, /Invalid evaluation clock timestamp/i);
+
+    // 5. Prepare isolated minimal passing spec+test fixture for GitHub API tests
+    fs.mkdirSync(path.join(fx.workspaceDir, 'clock_specs'), { recursive: true });
+    fs.mkdirSync(path.join(fx.workspaceDir, 'clock_test'), { recursive: true });
+    fs.writeFileSync(path.join(fx.workspaceDir, 'clock_specs/core.md'), '| REQ-001 | Clock check | High |\n');
+    fs.writeFileSync(path.join(fx.workspaceDir, 'clock_test/core.test.js'), '// @req REQ-001\n');
+
+    const makeOversizedStream = (onCancel) => {
+      const chunk = new Uint8Array(512 * 1024);
+      let sent = 0;
+      return new ReadableStream({
+        pull(controller) {
+          if (sent < 6) {
+            sent += 1;
+            controller.enqueue(chunk);
+          } else {
+            controller.close();
+          }
+        },
+        cancel() {
+          onCancel();
+        },
+      });
+    };
+
+    const apiEnvBase = {
+      GITHUB_WORKSPACE: fx.workspaceDir,
+      GITHUB_REPOSITORY: 'org/repo',
+      GITHUB_REF: 'refs/pull/42/merge',
+      GITHUB_API_URL: 'https://api.github.com',
+      'INPUT_SPEC-PATH': 'clock_specs',
+      'INPUT_TESTS-PATH': 'clock_test',
+      'INPUT_GITHUB-TOKEN': 'ghp_testtoken1234567890',
+    };
+
+    // 5a. Oversized fetch-pr-metadata stream (> 2 MiB) cancels stream cleanly
+    let metaCanceled = false;
+    let metaCalls = 0;
+    const metaRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: { ...apiEnvBase, 'INPUT_FETCH-PR-METADATA': 'true', 'INPUT_POST-PR-COMMENT': 'false' },
+      fetchImpl: async () => {
+        metaCalls += 1;
+        return {
+          status: 200,
+          type: 'basic',
+          headers: { get: () => '' },
+          body: makeOversizedStream(() => { metaCanceled = true; }),
+        };
+      },
+    });
+    assert.equal(metaCalls, 1);
+    assert.equal(metaCanceled, true);
+    assert.match(metaRun.stdout, /exceeded/i);
+
+    // 5b. Oversized post-pr-comment GET stream (> 2 MiB) cancels stream cleanly and skips POST/PATCH write
+    let listCanceled = false;
+    let listCalls = 0;
+    const listRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: { ...apiEnvBase, 'INPUT_FETCH-PR-METADATA': 'false', 'INPUT_POST-PR-COMMENT': 'true' },
+      fetchImpl: async () => {
+        listCalls += 1;
+        return {
+          status: 200,
+          type: 'basic',
+          headers: { get: () => '' },
+          body: makeOversizedStream(() => { listCanceled = true; }),
+        };
+      },
+    });
+    assert.equal(listCalls, 1);
+    assert.equal(listCanceled, true);
+    assert.match(listRun.stdout, /exceeded/i);
+
+    // 5c. opaqueredirect response is blocked in 1 attempt, body canceled, no write
+    let redirectCanceled = false;
+    let redirectCalls = 0;
+    const redirectRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: { ...apiEnvBase, 'INPUT_FETCH-PR-METADATA': 'false', 'INPUT_POST-PR-COMMENT': 'true' },
+      fetchImpl: async () => {
+        redirectCalls += 1;
+        return {
+          status: 200,
+          type: 'opaqueredirect',
+          headers: { get: () => '' },
+          body: {
+            async cancel() {
+              redirectCanceled = true;
+            },
+          },
+        };
+      },
+    });
+    assert.equal(redirectCalls, 1);
+    assert.equal(redirectCanceled, true);
+    assert.match(redirectRun.stdout, /redirect blocked/i);
+
+    // 5d. Successful POST upsert cancels response body once
+    let writeBodyCanceled = 0;
+    const calls = [];
+    const okUpsertRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: validNow,
+      env: { ...apiEnvBase, 'INPUT_FETCH-PR-METADATA': 'false', 'INPUT_POST-PR-COMMENT': 'true' },
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init?.method });
+        if (init?.method === 'GET') {
+          return {
+            status: 200,
+            type: 'basic',
+            headers: { get: () => '' },
+            text: async () => '[]',
+          };
+        }
+        return {
+          status: 201,
+          type: 'basic',
+          headers: { get: () => '' },
+          body: {
+            async cancel() {
+              writeBodyCanceled += 1;
+            },
+          },
+        };
+      },
+    });
+    assert.equal(okUpsertRun.exitCode, 0, okUpsertRun.stderr || okUpsertRun.stdout);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(writeBodyCanceled, 1);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('Markdown child subheadings, YAML indented hash lines in block scalars, and bounded JWT scan latency', () => {
+  const tJwt = performance.now();
+  const advOut = redactReleaseText('-eyJ'.repeat(65536));
+  assert.equal(advOut.redactionCount, 0);
+  assert.equal(performance.now() - tJwt < 250, true, '256 KiB JWT scan must finish < 250ms');
+
+  const mdA = [
+    '## REQ-101: Enforce MFA login',
+    'Base requirement body.',
+    '### Acceptance Criteria',
+    'Priority: Critical',
+    'Must enforce MFA.',
+    '### REQ-102: Nested child requirement',
+    'Child requirement body.',
+    '## REQ-103: Sibling requirement',
+    'Sibling body.',
+  ].join('\n');
+  const mdB = mdA.replace('Must enforce MFA.', 'Must enforce hardware MFA.');
+  const reqRe = buildDefaultReqIdRegex();
+  const reqsA = parseSpecsFromText(mdA, 'docs/auth.md', reqRe);
+  const reqsB = parseSpecsFromText(mdB, 'docs/auth.md', reqRe);
+  assert.equal(reqsA.length, 3);
+  const r101A = reqsA.find((r) => r.id === 'REQ-101');
+  const r101B = reqsB.find((r) => r.id === 'REQ-101');
+  assert.ok(r101A.rawBody.includes('### Acceptance Criteria'));
+  assert.ok(r101A.rawBody.includes('Must enforce MFA.'));
+  assert.equal(r101A.priority, 'Critical');
+  assert.equal(r101A.rawBody.includes('REQ-102'), false);
+  assert.equal(r101A.rawBody.includes('REQ-103'), false);
+  assert.notEqual(r101A.bodySha256, r101B.bodySha256);
+
+  const yamlA = [
+    '# Top-level comment ignored',
+    '- id: REQ-201',
+    '  title: Audit logging',
+    '  body: |',
+    '    First requirement line.',
+    '    # Security note retained',
+    '    Second requirement line.',
+    '- id: REQ-202',
+    '  title: Folded description',
+    '  description: >',
+    '    Intro text.',
+    '    # Compliance note retained',
+    '    Outro text.',
+  ].join('\n');
+  const yamlB = yamlA.replace('# Security note retained', '# Updated security note');
+  const yReqsA = parseSpecsFromText(yamlA, 'docs/reqs.yaml', reqRe);
+  const yReqsB = parseSpecsFromText(yamlB, 'docs/reqs.yaml', reqRe);
+  assert.equal(yReqsA.length, 2);
+  assert.ok(yReqsA[0].rawBody.includes('# Security note retained'));
+  assert.ok(yReqsA[1].rawBody.includes('# Compliance note retained'));
+  assert.notEqual(yReqsA[0].bodySha256, yReqsB[0].bodySha256);
+});
+
+test('SpecTrace action parser parity and accurate scannedFiles=0 on single skipped or excluded files', () => {
+  const reqRe = buildDefaultReqIdRegex();
+  const fx = makeFixture();
+  try {
+    // 1. Headered CSV & Markdown table preserve underscores and avoid positional fallback
+    const csvReqs = parseSpecsFromText('req_id,safety_class\nREQ-010,Class A\n', 'docs/safety.csv', reqRe);
+    assert.equal(csvReqs.length, 1);
+    assert.equal(csvReqs[0].title, 'REQ-010');
+    assert.equal(csvReqs[0].status, 'Approved');
+    assert.equal(csvReqs[0].priority, 'Class A');
+
+    const mdTable = ['| req_id | safety_class |', '| --- | --- |', '| REQ-020 | Class C |'].join('\n');
+    const tableReqs = parseSpecsFromText(mdTable, 'docs/table.md', reqRe);
+    assert.equal(tableReqs.length, 1);
+    assert.equal(tableReqs[0].title, 'REQ-020');
+    assert.equal(tableReqs[0].status, 'Approved');
+    assert.equal(tableReqs[0].priority, 'Class C');
+
+    // 2. Bracketed & checkbox bullets parse; TOC links and fenced code ignored
+    const mdBullets = [
+      '- [REQ-030] Bracketed req',
+      '- [ ] REQ-031 Unchecked req',
+      '- [x] REQ-032 Checked req',
+      '- [REQ-033](#req-033)',
+      '```md',
+      '### REQ-034: Ignored fenced heading',
+      '```',
+    ].join('\n');
+    assert.deepEqual(
+      parseSpecsFromText(mdBullets, 'docs/bullets.md', reqRe).map((r) => ({ id: r.id, title: r.title })),
+      [
+        { id: 'REQ-030', title: 'Bracketed req' },
+        { id: 'REQ-031', title: 'Unchecked req' },
+        { id: 'REQ-032', title: 'Checked req' },
+      ]
+    );
+
+    // 3. Cross-file precedence: strong (3) > md-table (2) > md-bullet (1)
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'docs/specs/00-index.md'),
+      '- [REQ-040] Weak bullet\n| REQ-041 | Table title | Approved | Class B |\n- [REQ-042] Weak bullet\n'
+    );
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'docs/specs/50-table.md'),
+      '| req_id | title | safety_class |\n| --- | --- | --- |\n| REQ-042 | Promoted table | Class A |\n'
+    );
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'docs/specs/99-specs.md'),
+      '### REQ-040: Canonical heading\nPriority: Critical\n### REQ-041: Canonical heading 41\n### REQ-043: First strong\n'
+    );
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'docs/specs/99-dup.md'),
+      '### REQ-043: Second strong\n'
+    );
+    const precScan = scanRepositoryRtm(
+      { spec: { resolved: path.join(fx.workspaceDir, 'docs/specs'), relPrefix: 'docs/specs' }, src: null, tests: null },
+      { maxFiles: 50, reqIdRegex: reqRe }
+    );
+    assert.equal(precScan.ok, true);
+    assert.equal(precScan.requirements.find((r) => r.id === 'REQ-040')?.title, 'Canonical heading');
+    assert.equal(precScan.requirements.find((r) => r.id === 'REQ-041')?.title, 'Canonical heading 41');
+    assert.equal(precScan.requirements.find((r) => r.id === 'REQ-042')?.title, 'Promoted table');
+    assert.equal(precScan.notices.filter((n) => n.includes('Duplicate requirement ID')).length, 1);
+    assert.ok(precScan.notices.some((n) => n.includes('REQ-043')));
+
+    // 4. Single skipped/excluded files report scannedFiles: 0
+    const binFile = path.join(fx.workspaceDir, 'bin.md');
+    fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02]));
+    const badJsonFile = path.join(fx.workspaceDir, 'bad.json');
+    fs.writeFileSync(badJsonFile, '{invalid');
+    const exclExtFile = path.join(fx.workspaceDir, 'notes.pdf');
+    fs.writeFileSync(exclExtFile, 'fake');
+    const exclGlobFile = path.join(fx.workspaceDir, 'skip.md');
+    fs.writeFileSync(exclGlobFile, '### REQ-099: Excluded\n');
+
+    assert.equal(scanRepositoryRtm({ spec: { resolved: binFile, relPrefix: 'bin.md' }, src: null, tests: null }, { maxFiles: 50 }).scannedFiles, 0);
+    const badJsonScan = scanRepositoryRtm({ spec: { resolved: badJsonFile, relPrefix: 'bad.json' }, src: null, tests: null }, { maxFiles: 50 });
+    assert.equal(badJsonScan.ok, false);
+    assert.equal(badJsonScan.exitCode, 2);
+    assert.equal(scanRepositoryRtm({ spec: { resolved: exclExtFile, relPrefix: 'notes.pdf' }, src: null, tests: null }, { maxFiles: 50 }).scannedFiles, 0);
+    assert.equal(
+      scanRepositoryRtm({ spec: { resolved: exclGlobFile, relPrefix: 'skip.md' }, src: null, tests: null }, { maxFiles: 50, glob: '*.json' }).scannedFiles,
+      0
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('terminal formatting neutralizes workflow commands, YAML block scalar modifiers and ID aliases parse cleanly, and malformed JSON spec fails closed', async () => {
+  const fx = makeFixture();
+  const reqRe = buildDefaultReqIdRegex();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. formatTerminal strips newlines, C0/C1 controls, and Unicode line separators
+    const term = formatTerminal(
+      {
+        passed: false,
+        matrixSha256: '0'.repeat(64),
+        manifest: { attestationSignature: null },
+        summary: {
+          requirementCount: 1,
+          forwardCoveragePct: 0,
+          forwardCoveredCount: 0,
+          verificationCoveragePct: 0,
+          verifiedCount: 0,
+          orphanCount: 0,
+          driftedCount: 0,
+          violationCount: 1,
+          waivedCount: 0,
+        },
+        violations: [
+          {
+            ruleId: 'ST-002',
+            target: 'REQ-001\n::stop-commands::x\nfile.md',
+            message: 'Missing link\r\n::error::injected\u2028tail',
+          },
+        ],
+      },
+      'Free\n::warning::spoof'
+    );
+    assert.equal(term.includes('\u2028'), false);
+    assert.equal(
+      term.split('\n').some((ln) => /^::(?:stop-commands|error|warning)::/.test(ln)),
+      false,
+      'Workflow commands must never start a terminal output line'
+    );
+
+    // 2. YAML block scalar modifiers (|-, >-, |+, >+, |2, >2, |2-) preserve body lines for ST-005 drift detection
+    for (const mod of ['|-', '>-', '|+', '>+', '|2', '>2', '|2-']) {
+      const y1 = `- id: REQ-201\n  title: Drift Check\n  body: ${mod}\n    Alpha invariant line\n    Beta invariant line\n`;
+      const y2 = `- id: REQ-201\n  title: Drift Check\n  body: ${mod}\n    Alpha invariant line\n    Beta CHANGED line\n`;
+      const p1 = parseSpecsFromText(y1, 'docs/spec.yml', reqRe);
+      const p2 = parseSpecsFromText(y2, 'docs/spec.yml', reqRe);
+      assert.equal(p1.length, 1, `Expected 1 parsed requirement for modifier ${mod}`);
+      assert.ok(p1[0].rawBody.includes('Beta invariant line'), `Missing block body for modifier ${mod}`);
+      assert.notEqual(p1[0].bodySha256, p2[0].bodySha256, `Drift hash must change for modifier ${mod}`);
+    }
+
+    // 3. YAML ID aliases (req_id, reqId, requirement_id) match JSON/CSV header parity
+    const yamlAliases = [
+      '- req_id: REQ-301',
+      '  title: Snake Req',
+      '- reqId: REQ-302',
+      '  title: Camel Req',
+      '- requirement_id: REQ-303',
+      '  title: Full Snake Req',
+    ].join('\n');
+    const aliasParsed = parseSpecsFromText(yamlAliases, 'docs/aliases.yaml', reqRe);
+    assert.deepEqual(
+      aliasParsed.map((r) => r.id),
+      ['REQ-301', 'REQ-302', 'REQ-303']
+    );
+
+    // 4. Malformed JSON spec fails closed (exit 2) in scanRepositoryRtm and runSpecTraceAction
+    const badPath = path.join(fx.workspaceDir, 'docs/specs/malformed.json');
+    fs.writeFileSync(badPath, '{broken-json');
+    const scanFail = scanRepositoryRtm(
+      { spec: { resolved: path.join(fx.workspaceDir, 'docs/specs'), relPrefix: 'docs/specs' }, src: null, tests: null },
+      { maxFiles: 50, reqIdRegex: reqRe }
+    );
+    assert.equal(scanFail.ok, false);
+    assert.equal(scanFail.exitCode, 2);
+    assert.match(scanFail.error, /malformed JSON specification/i);
+
+    const actFail = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+      },
+    });
+    assert.equal(actFail.exitCode, 2);
+    assert.match(actFail.stderr, /malformed JSON specification/i);
+    fs.unlinkSync(badPath);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('YAML inline comments, list-start block scalar indent, JSON requirement_id alias, escaped Markdown table pipes, and empty JSON fail-closed', async () => {
+  const fx = makeFixture();
+  const reqRe = buildDefaultReqIdRegex();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. YAML inline comments on unquoted and quoted scalars
+    const yamlInline = [
+      '- id: REQ-001 # pending',
+      '  title: "Auth #1" # note',
+      "- summary: 'Retry #2' # trailing",
+      '  id: REQ-005',
+    ].join('\n');
+    const inlineParsed = parseSpecsFromText(yamlInline, 'docs/inline.yml', reqRe);
+    assert.equal(inlineParsed.length, 2);
+    assert.equal(inlineParsed[0].id, 'REQ-001');
+    assert.equal(inlineParsed[0].title, 'Auth #1');
+    assert.equal(inlineParsed[1].id, 'REQ-005');
+    assert.equal(inlineParsed[1].title, 'Retry #2');
+
+    // 2. YAML list item starting with block scalar exits at sibling key column
+    const yamlBlockFirst = [
+      '- body: |',
+      '    Line A',
+      '    Line B',
+      '  id: REQ-002',
+      '  title: Block First',
+    ].join('\n');
+    const bfParsed = parseSpecsFromText(yamlBlockFirst, 'docs/bf.yml', reqRe);
+    assert.equal(bfParsed.length, 1);
+    assert.equal(bfParsed[0].id, 'REQ-002');
+    assert.equal(bfParsed[0].title, 'Block First');
+    assert.ok(bfParsed[0].rawBody.includes('Line A'));
+    assert.ok(bfParsed[0].rawBody.includes('Line B'));
+    assert.equal(bfParsed[0].rawBody.includes('id: REQ-002'), false);
+
+    // 3. JSON spec requirement_id alias
+    const jsonAlias = JSON.stringify({
+      requirements: [{ requirement_id: 'REQ-003', title: 'Json Alias' }],
+    });
+    const jParsed = parseSpecsFromText(jsonAlias, 'docs/alias.json', reqRe);
+    assert.equal(jParsed.length, 1);
+    assert.equal(jParsed[0].id, 'REQ-003');
+    assert.equal(jParsed[0].title, 'Json Alias');
+
+    // 4. Markdown table row splits only on unescaped pipes and unescapes \| -> |
+    const mdEsc = [
+      '| ID | Title | Status | Priority |',
+      '| --- | --- | --- | --- |',
+      '| REQ-004 | Auth \\| SSO Gate | Approved | Critical |',
+    ].join('\n');
+    const mParsed = parseSpecsFromText(mdEsc, 'docs/esc.md', reqRe);
+    assert.equal(mParsed.length, 1);
+    assert.equal(mParsed[0].id, 'REQ-004');
+    assert.equal(mParsed[0].title, 'Auth | SSO Gate');
+    assert.equal(mParsed[0].status, 'Approved');
+    assert.equal(mParsed[0].priority, 'Critical');
+
+    // 5. Empty / whitespace-only .json spec fails closed (exit 2) while parseSpecsFromText stays non-throwing
+    assert.doesNotThrow(() => parseSpecsFromText('   \n', 'empty.json', reqRe));
+    const emptyJsonPath = path.join(fx.workspaceDir, 'docs/specs/empty.json');
+    fs.writeFileSync(emptyJsonPath, '   \n');
+    const scanEmpty = scanRepositoryRtm(
+      { spec: { resolved: path.join(fx.workspaceDir, 'docs/specs'), relPrefix: 'docs/specs' }, src: null, tests: null },
+      { maxFiles: 50, reqIdRegex: reqRe }
+    );
+    assert.equal(scanEmpty.ok, false);
+    assert.equal(scanEmpty.exitCode, 2);
+    assert.match(scanEmpty.error, /Malformed JSON specification/i);
+
+    const actEmpty = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+      },
+    });
+    assert.equal(actEmpty.exitCode, 2);
+    assert.match(actEmpty.stderr, /Malformed JSON specification/i);
+    fs.unlinkSync(emptyJsonPath);
+
+    // 6. Double-quoted YAML escape decoding distinguishes \n from literal n and preserves unknown escapes
+    const escYaml = [
+      '- id: REQ-010',
+      '  title: "Esc \\"q\\" \\\\ \\t ok \\x"',
+      '  body: "a\\nb"',
+      '- id: REQ-011',
+      '  title: "Esc \\"q\\" \\\\ \\t ok \\x"',
+      '  body: "anb"',
+    ].join('\n');
+    const escParsed = parseSpecsFromText(escYaml, 'docs/esc.yml', reqRe);
+    assert.equal(escParsed.length, 2);
+    assert.equal(escParsed[0].title, 'Esc "q" \\ \t ok \\x');
+    assert.equal(escParsed[0].rawBody, 'a\nb');
+    assert.equal(escParsed[1].rawBody, 'anb');
+    assert.notEqual(escParsed[0].bodySha256, escParsed[1].bodySha256);
+  } finally {
+    fx.cleanup();
+  }
 });

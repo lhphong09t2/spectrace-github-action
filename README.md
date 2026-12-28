@@ -3,8 +3,8 @@
 Zero-egress GitHub Marketplace Action (`node20`, `0` external dependencies, `0` shell execution) for deterministic **Requirements Traceability Matrix (RTM)** verification, Forward/Verification coverage gating, orphan requirement detection, and SHA-256 **Spec-Drift** enforcement for regulated software teams (**FDA 21 CFR Part 11**, **IEC 62304**, **ISO 26262**, **ISO 13485**, and **SOC 2 CC8.1**).
 
 - **Multi-Format Specification Parsing:** Extracts requirement IDs (`REQ-001`, `SPEC-12`, `SRS-104`, `USER-10`, `FDA-21CFR-820`, `ISO-13485-4`, `IEC-62304-5`, `ISO-26262-6`, `SOC2-101`) from Markdown tables/headings/lists, JSON, YAML, and CSV files, computing a deterministic SHA-256 digest of each normalized requirement body.
-- **Forward & Verification Coverage + Orphan Detection:** Scans `src-path` and `tests-path` using bounded `O_RDONLY | O_NOFOLLOW` + full-buffer NUL binary skipping to map `@req REQ-001` / `REQ-001` links, flagging unimplemented requirements (`ST-002`), unverified requirements (`ST-003`), orphan code/test IDs (`ST-004`), and baseline SHA-256 spec drift (`ST-005`).
-- **Audit-Grade Zero-Echo Exports:** Emits canonical UTF-16-sorted JSON RTM (`matrix_sha256`), HTML-escaped Markdown pack, OWASP formula-safe CSV (C0/DEL and lone-surrogate stripping before formula neutralization, UTF-8 BOM, CRLF), and SARIF v2.1.0 for GitHub Code Scanning.
+- **Forward & Verification Coverage + Orphan Detection:** Scans `src-path` and `tests-path` using bounded `lstatSync` + `O_RDONLY | O_NOFOLLOW` + full-buffer NUL, UTF-16/UTF-32 BOM, and fatal UTF-8 binary skipping (with invisible-Unicode normalization on requirement IDs and ignored dirs) to map `@req REQ-001` / `REQ-001` links, flagging unimplemented requirements (`ST-002`), unverified requirements (`ST-003`), orphan code/test IDs (`ST-004`), and baseline SHA-256 spec drift (`ST-005`).
+- **Audit-Grade Zero-Echo Exports:** Emits canonical UTF-16-sorted JSON RTM (`matrix_sha256`), HTML-escaped Markdown pack (`\u2028`/`\u2029` normalized), OWASP formula-safe CSV (C0/DEL/C1 and lone-surrogate stripping before expanded formula/Unicode trigger neutralization, UTF-8 BOM, CRLF), and SARIF v2.1.0 for GitHub Code Scanning.
 - **Zero Outbound Network Egress by Default:** `fetch-pr-metadata` and `post-pr-comment` default to `'false'`; offline Ed25519 `.lic` verification runs 100% locally via `node:crypto`.
 
 ## Free MIT Action & Offline Fleet Entitlements
@@ -12,8 +12,8 @@ Zero-egress GitHub Marketplace Action (`node20`, `0` external dependencies, `0` 
 | Tier | Licensing Mode & Scope |
 |---|---|
 | **Free Core Action** | `$0` (MIT) -- Up to `50` scanned files across specs, source, and tests; standard requirement ID grammar; Forward/Verification coverage, orphan detection, SHA-256 spec-drift (`ST-001..ST-006`); JSON, Markdown, OWASP CSV, SARIF v2.1.0, and HTML-escaped Job Summary |
-| **Team (Offline `.lic`)** | Optional air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` scanned files, statically ReDoS-guarded custom `req-id-pattern`, org Ed25519 RTM signing, and SHA-256-bound policy waivers |
-| **Enterprise (Offline `.lic`)** | Optional multi-repo org air-gapped Ed25519 `.lic`, `0` bytes outbound license telemetry, up to `5,000` scanned files per run, self-hosted VPC runner support |
+| **Team Annual (Offline `.lic`)** | `$399/yr` -- Shared CLI Pro Team Annual air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` scanned files, statically ReDoS-guarded custom `req-id-pattern`, org Ed25519 RTM signing, and SHA-256-bound policy waivers (`$39/mo` Team Monthly online cache leases do not unlock Action Pro offline mode) |
+| **Enterprise Annual (Offline `.lic`)** | `$999/yr` -- Shared CLI Pro multi-repo org air-gapped Ed25519 `.lic`, `0` bytes outbound license telemetry, up to `5,000` scanned files per run, self-hosted VPC runner support |
 
 Browse live RevClamp apps at [revclamp.com/apps](https://revclamp.com/apps).
 
@@ -76,7 +76,6 @@ jobs:
 
       - name: Check SHA-256 spec drift against frozen baseline
         uses: lhphong09t2/spectrace-github-action@v1
-        continue-on-error: true
         with:
           spec-path: ./docs/specs
           src-path: ./src
@@ -138,7 +137,7 @@ jobs:
 | `ST-006` | SOC 2 CC6.1 | Exposed secret detected and scrubbed in traceability metadata |
 | `ST-007` | Licensing Gate | Pro-only org signing, policy waivers, or custom `req-id-pattern` requested without valid Pro offline `.lic` |
 
-Exit codes: `0` = PASS, `1` = Policy violation (`fail-on-policy: 'true'`), `2` = Security/input/license/cap error.
+Exit codes: `0` = PASS (or advisory mode when `fail-on-policy: 'false'`, where `passed` may be `false`), `1` = Policy violation (`fail-on-policy: 'true'`), `2` = Security/input/license/cap error.
 
 ## Local Verification
 

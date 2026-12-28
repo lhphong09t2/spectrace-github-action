@@ -90,11 +90,11 @@ inputs:
     required: false
     default: 'true'
   license-key:
-    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team or Enterprise fleet runs (or pass via REVCLAVE_LICENSE_KEY / SPECTRACE_LICENSE_JSON; masked immediately via ::add-mask::).'
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team Annual ($399/yr) or Enterprise Annual ($999/yr) fleet runs (Team Monthly $39/mo online cache leases do not unlock Action Pro offline mode; or pass via REVCLAVE_LICENSE_KEY / SPECTRACE_LICENSE_JSON; masked immediately via ::add-mask::).'
     required: false
     default: ''
   license-file:
-    description: 'Optional path to offline Ed25519 .lic file (Team or Enterprise; strictly inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    description: 'Optional path to offline Ed25519 .lic file (Team Annual $399/yr or Enterprise Annual $999/yr only; Team Monthly $39/mo online cache leases are not supported; strictly inside GITHUB_WORKSPACE or RUNNER_TEMP).'
     required: false
     default: ''
   fetch-pr-metadata:
@@ -114,7 +114,7 @@ outputs:
   passed:
     description: 'true when zero blocking ST-001..ST-007 policy gate violations occurred; otherwise false.'
   exit-code:
-    description: 'Deterministic gate exit code: 0 (PASS), 1 (POLICY VIOLATION), or 2 (SECURITY/INPUT/LICENSE/CAP ERROR).'
+    description: 'Deterministic gate exit code: 0 (PASS, or advisory mode when fail-on-policy=false with passed=false), 1 (POLICY VIOLATION), or 2 (SECURITY/INPUT/LICENSE/CAP ERROR).'
   tier:
     description: 'Active execution tier (free, team, or enterprise).'
   requirement-count:
