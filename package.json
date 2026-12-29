@@ -1,6 +1,6 @@
 {
   "name": "@revclamp/spectrace-github-action",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Zero-egress GitHub Action for deterministic Requirements Traceability Matrix (RTM), Forward/Verification coverage, SHA-256 spec-drift detection, and regulated CI gates.",
   "type": "module",
   "main": "./dist/index.mjs",
