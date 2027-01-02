@@ -8,9 +8,11 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  ACTION_VERSION,
   buildSafeMarkdownReport,
   collectAllowedRoots,
   escapeHtmlMarkdown,
+  escapeWorkflowData,
   formatGithubOutputs,
   MAX_PR_COMMENT_BYTES,
   MAX_STEP_SUMMARY_BYTES,
@@ -486,7 +488,7 @@ test('All ST-001..ST-007 policy rules, baseline spec-drift (mutated/removed/unap
         'INPUT_SARIF-FILE': 'out/policy.sarif',
       },
     });
-    assert.equal(policyRun.exitCode, 1);
+    assert.equal(policyRun.exitCode, 2);
     const ids = new Set(policyRun.rtm.violations.map((v) => v.ruleId));
     assert.equal(ids.has('ST-002'), true, 'Missing code link ST-002');
     assert.equal(ids.has('ST-003'), true, 'Missing test link ST-003');
@@ -525,8 +527,6 @@ test('All ST-001..ST-007 policy rules, baseline spec-drift (mutated/removed/unap
           { rule: 'ST-003', target: 'REQ-099', sha256: req099Sha, owner: 'qa-lead', reason: 'Deferred test', expiresAt: '2027-02-01T00:00:00Z' },
           { rule: 'ST-004', target: 'REQ-999', owner: 'qa-lead', reason: 'Legacy comment cleanup', expiresAt: '2027-02-01T00:00:00Z' },
           { rule: 'ST-004', target: 'USER-10', owner: 'qa-lead', reason: 'Retired ref cleanup', expiresAt: '2027-02-01T00:00:00Z' },
-          // ST-006 must remain strictly non-waivable!
-          { rule: 'ST-006', target: '*', owner: 'bad', reason: 'Attempt to waive secret leak', expiresAt: '2027-02-01T00:00:00Z' },
         ],
       })
     );
@@ -655,7 +655,7 @@ test('Zero-echo secret redaction across ALL 9 surfaces, OWASP CSV C0/surrogate/f
     assert.equal(neutralizeOwaspCsvCell('-2+3'), '\'-2+3');
     assert.equal(neutralizeOwaspCsvCell('@SUM(1,2)'), '\'@SUM(1,2)');
     assert.equal(neutralizeOwaspCsvCell('\u2060=1+1'), '\'\u2060=1+1');
-    assert.equal(neutralizeOwaspCsvCell('\u200E+CMD()'), '\'\u200E+CMD()');
+    assert.equal(neutralizeOwaspCsvCell('\u200E+CMD()'), '\'+CMD()');
     assert.equal(neutralizeOwaspCsvCell('\u00AD-2+3'), '\'\u00AD-2+3');
     assert.equal(neutralizeOwaspCsvCell('\u034F@SUM(1,2)'), '\'\u034F@SUM(1,2)');
 
@@ -2189,6 +2189,747 @@ test('YAML inline comments, list-start block scalar indent, JSON requirement_id 
     assert.equal(escParsed[0].rawBody, 'a\nb');
     assert.equal(escParsed[1].rawBody, 'anb');
     assert.notEqual(escParsed[0].bodySha256, escParsed[1].bodySha256);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('Pre-serialization secret scrubbing preserves matrix_sha256 & Ed25519 signatures, blocks JSON-special/percent leaks, supports OKP JWK signing keys, and strips BiDi Trojan Source controls', async () => {
+  const fx = makeFixture();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    const { publicKey, privateKey } = makeEd25519KeyPair();
+    const orgKeys = makeEd25519KeyPair();
+    const jwkPrivate = orgKeys.privateKey.export({ format: 'jwk' });
+    const jwkKeyPath = path.join(fx.runnerTemp, 'org-rtm-ed25519.jwk.json');
+    fs.writeFileSync(jwkKeyPath, JSON.stringify(jwkPrivate, null, 2));
+
+    const plainEnvSecret = 'custom_plain_ci_token_424242';
+    const jsonEscSecret = 'my"sec\\ret_json_7788';
+    const pctEnvSecret = 'corp_%25_pct_secret_9988';
+    const proLic = JSON.stringify(makeSignedProLicense(privateKey));
+
+    // 1. Plain env secret + JWK OKP signing key: matrix_sha256 and Ed25519 signature MUST verify on exact written bytes
+    const secDir = path.join(fx.workspaceDir, 'sec_specs');
+    fs.mkdirSync(secDir, { recursive: true });
+    fs.writeFileSync(path.join(secDir, 'req.md'), `### REQ-001: Title ${plainEnvSecret}\nBody text.\n`);
+    fs.writeFileSync(path.join(fx.workspaceDir, 'test/sec.test.js'), '// @verifies REQ-001\n');
+
+    const signedRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      publicKey,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: fx.runnerTemp,
+        REVCLAMP_LICENSE_KEY: proLic,
+        GITHUB_TOKEN: plainEnvSecret,
+        'INPUT_SPEC-PATH': 'sec_specs',
+        'INPUT_TESTS-PATH': 'test/sec.test.js',
+        'INPUT_SIGNING-KEY-FILE': jwkKeyPath,
+        'INPUT_RTM-OUT': 'out/signed-scrubbed.json',
+      },
+    });
+    assert.equal(signedRes.exitCode, 1);
+    assert.equal(signedRes.outputs.tier, 'team');
+    assert.ok(signedRes.stdout.includes(`::add-mask::${jwkPrivate.d}`), 'JWK private scalar d must be masked');
+    assert.ok(signedRes.rtm.violations.some((v) => v.ruleId === 'ST-006'), 'Scrubbed env secret must trigger ST-006');
+    assert.ok(signedRes.rtm.summary.scrubbedSecretCount >= 1);
+
+    const writtenRaw = fs.readFileSync(path.join(fx.workspaceDir, 'out/signed-scrubbed.json'), 'utf8');
+    assert.equal(writtenRaw.includes(plainEnvSecret), false);
+    assert.equal(writtenRaw.includes(jwkPrivate.d), false);
+    const writtenObj = JSON.parse(writtenRaw);
+    const unsignedCopy = { ...writtenObj };
+    delete unsignedCopy.attestationSignature;
+    delete unsignedCopy.matrix_sha256;
+    const recomputedPayload = JSON.stringify(unsignedCopy, null, 2) + '\n';
+    const recomputedSha = crypto.createHash('sha256').update(recomputedPayload, 'utf8').digest('hex');
+    assert.equal(recomputedSha, writtenObj.matrix_sha256, 'matrix_sha256 must match exact written JSON');
+    const sigB64Url = writtenObj.attestationSignature.signatureBase64Url;
+    const sigBuf = Buffer.from(sigB64Url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (sigB64Url.length % 4)) % 4), 'base64');
+    assert.equal(crypto.verify(null, Buffer.from(recomputedPayload, 'utf8'), orgKeys.publicKey, sigBuf), true, 'Ed25519 signature must verify on exact written JSON');
+
+    // 2. JSON-special (" and \) and %-bearing env secrets never leak into rtm.json, sarif-file, or unescaped ::add-mask::
+    const jsonLeakDir = path.join(fx.workspaceDir, 'json_leak_specs');
+    fs.mkdirSync(jsonLeakDir, { recursive: true });
+    fs.writeFileSync(path.join(jsonLeakDir, 'req.md'), `### REQ-001: Title ${jsonEscSecret}\nSafe body.\n`);
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'pct_baseline.json'),
+      JSON.stringify({
+        requirements: [
+          { id: 'REQ-OLD', bodySha256: 'a'.repeat(64), sourceFile: `dir/${pctEnvSecret}/old.md` },
+        ],
+      })
+    );
+
+    const escRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: fx.runnerTemp,
+        GITHUB_TOKEN: jsonEscSecret,
+        'INPUT_GITHUB-TOKEN': pctEnvSecret,
+        'INPUT_SPEC-PATH': 'json_leak_specs',
+        'INPUT_TESTS-PATH': 'test/sec.test.js',
+        'INPUT_BASELINE-RTM': 'pct_baseline.json',
+        'INPUT_RTM-OUT': 'out/esc.json',
+        'INPUT_SARIF-FILE': 'out/esc.sarif',
+      },
+    });
+    assert.equal(escRes.exitCode, 1);
+    assert.ok(escRes.stdout.includes('::add-mask::corp_%2525_pct_secret_9988'), '::add-mask:: must escape % -> %25');
+    const escJson = fs.readFileSync(path.join(fx.workspaceDir, 'out/esc.json'), 'utf8');
+    const escSarif = fs.readFileSync(path.join(fx.workspaceDir, 'out/esc.sarif'), 'utf8');
+    for (const leaked of [jsonEscSecret, JSON.stringify(jsonEscSecret).slice(1, -1), pctEnvSecret, 'corp_%_pct_secret_9988']) {
+      assert.equal(escJson.includes(leaked), false, `rtm.json leaked ${leaked}`);
+      assert.equal(escSarif.includes(leaked), false, `sarif-file leaked ${leaked}`);
+    }
+
+    // 3. Unicode BiDi Trojan Source controls stripped across JSON, CSV, MD, Summary, PR comment, SARIF, terminal, and workflow data
+    const bidi = '\u202E';
+    const lri = '\u2066';
+    const lrm = '\u200E';
+    const bidiDir = path.join(fx.workspaceDir, 'bidi_specs');
+    fs.mkdirSync(bidiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(bidiDir, 'bidi.json'),
+      JSON.stringify([{ id: 'REQ-010', title: `Approve ${bidi}gpj.exe${lri}${lrm}`, body: 'Check BiDi' }])
+    );
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'bidi_pr.json'),
+      JSON.stringify({ number: 5, title: `PR ${bidi}title`, author: `dev${bidi}1` })
+    );
+    const sumFile = path.join(fx.tmp, 'bidi_summary.md');
+    const bidiRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_STEP_SUMMARY: sumFile,
+        'INPUT_SPEC-PATH': 'bidi_specs',
+        'INPUT_PR-METADATA-FILE': 'bidi_pr.json',
+        'INPUT_RTM-OUT': 'out/bidi.json',
+        'INPUT_MARKDOWN-OUT': 'out/bidi.md',
+        'INPUT_CSV-OUT': 'out/bidi.csv',
+        'INPUT_SARIF-FILE': 'out/bidi.sarif',
+      },
+    });
+    assert.equal(bidiRes.exitCode, 1);
+    const bidiOutputs = [
+      bidiRes.stdout,
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi.json'), 'utf8'),
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi.md'), 'utf8'),
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi.csv'), 'utf8'),
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi.sarif'), 'utf8'),
+      fs.readFileSync(sumFile, 'utf8'),
+      escapeWorkflowData(`msg ${bidi}${lri}`),
+      escapeHtmlMarkdown(`cell ${bidi}${lri}`),
+    ];
+    for (const surface of bidiOutputs) {
+      assert.equal(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(surface), false, 'BiDi control character survived');
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('Redactor precision: password-only URLs trigger ST-006, non-example emails scrub cleanly without false ST-006, and benign SRS prose has zero false positives', async () => {
+  const fx = makeFixture();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    // 1. Password-only credential URLs redact and count as secrets
+    for (const uri of [
+      'redis://:Sup3rS3cretRedisPass99@redis.internal:6379/0',
+      'rediss://:RedissPass99@redis.internal:6380/0',
+      'amqp://:AmqpPass8899@mq.internal:5672/',
+      'amqps://:AmqpsPass7788@mq.internal:5671/',
+      'postgres://:PgPass5566@db.internal:5432/app',
+    ]) {
+      const r = redactReleaseText(`Connect to ${uri}`);
+      assert.equal(r.secretRedactionCount, 1, `Password-only URI must redact: ${uri}`);
+      assert.equal(r.redactedText.includes('Pass'), false);
+    }
+
+    const redisDir = path.join(fx.workspaceDir, 'redis_specs');
+    fs.mkdirSync(redisDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(redisDir, 'req.md'),
+      '### REQ-001: Cache Connection\nUse redis://:Sup3rS3cretRedisPass99@redis.internal:6379/0\n'
+    );
+    const redisRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'redis_specs',
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+        'INPUT_RTM-OUT': 'out/redis.json',
+      },
+    });
+    assert.equal(redisRun.exitCode, 1);
+    assert.ok(redisRun.rtm.violations.some((v) => v.ruleId === 'ST-006'));
+    assert.equal(fs.readFileSync(path.join(fx.workspaceDir, 'out/redis.json'), 'utf8').includes('Sup3rS3cretRedisPass99'), false);
+
+    // 2. Non-example emails (including sentence-final) scrub cleanly while preserving safe domains & package specs
+    assert.equal(redactReleaseText('Contact alice@acme-med.com.').redactedText, 'Contact [REDACTED_EMAIL].');
+    assert.equal(redactReleaseText('Contact alice@acme-med.co.uk.').redactedText, 'Contact [REDACTED_EMAIL].');
+    assert.equal(redactReleaseText('Contact alice@acme-med.com...').redactedText, 'Contact [REDACTED_EMAIL]...');
+    assert.equal(redactReleaseText('Contact docs@example.com.').redactionCount, 0);
+    assert.equal(redactReleaseText('Depends on pkg@1.2.3 and @scope/pkg@2.0.1.').redactionCount, 0);
+    assert.equal(redactReleaseText('Contact alice@acme-med.com.').secretRedactionCount, 0);
+
+    // 3. Benign SRS compliance prose triggers ZERO false ST-006 failures
+    assert.equal(
+      redactReleaseText('design-tokens: REQ-004 UI palette standardization').redactedText,
+      'design-tokens: REQ-004 UI palette standardization'
+    );
+    assert.equal(redactReleaseText('tokenizer: Deterministic AST lexer specification').redactionCount, 0);
+    const srsDir = path.join(fx.workspaceDir, 'srs_prose');
+    fs.mkdirSync(srsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(srsDir, 'srs.md'),
+      [
+        '### REQ-001: Clinician Authentication Policy',
+        'Password: Minimum 12 characters required for all clinicians.',
+        'Secret: Rotation policy must enforce 90-day lifecycle.',
+        'Token: Expiration must occur after 15 minutes.',
+        'Require Bearer OAuth2.0 compliance and Basic Base64Url encoding.',
+        'tokenizer: Deterministic AST lexer specification.',
+        'passwordless: WebAuthn login flow.',
+        'Contact qa-lead@acme-med.com. for review.',
+        '',
+        '### REQ-004: design-tokens: REQ-004 UI palette standardization',
+        'Use deterministic design tokens across UI components.',
+      ].join('\n')
+    );
+    fs.writeFileSync(path.join(fx.workspaceDir, 'test/srs.test.js'), '// @verifies REQ-001 REQ-004\n');
+    const srsRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'srs_prose',
+        'INPUT_TESTS-PATH': 'test/srs.test.js',
+        'INPUT_RTM-OUT': 'out/srs.json',
+      },
+    });
+    assert.equal(srsRun.exitCode, 0, srsRun.stderr || srsRun.stdout);
+    assert.equal(srsRun.outputs['requirement-count'], '2');
+    assert.equal(srsRun.rtm.summary.scrubbedSecretCount, 0);
+    assert.equal(srsRun.rtm.requirements.find((r) => r.id === 'REQ-004').title, 'design-tokens: REQ-004 UI palette standardization');
+    assert.equal(fs.readFileSync(path.join(fx.workspaceDir, 'out/srs.json'), 'utf8').includes('qa-lead@acme-med.com'), false);
+
+    // Real KV and header credentials still redact
+    assert.equal(redactReleaseText('Password: MyRealPass99!').secretRedactionCount, 1);
+    assert.equal(redactReleaseText('password=Minimum').secretRedactionCount, 1);
+    assert.equal(redactReleaseText('{"password":"Minimum"}').secretRedactionCount, 1);
+    assert.equal(redactReleaseText('Authorization: Bearer OAuth2.0').secretRedactionCount, 1);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('Scanner accuracy: Markdown inline tables, anti-self-ingestion, overlapping src-path=".", root/RUNNER_TEMP relPrefix, YAML hardening, dotted IDs, duplicate IDs, physical CSV/JSON lines, EACCES, and binary/build-dir budget', async () => {
+  const fx = makeFixture();
+  const now = new Date('2026-12-25T14:00:00Z');
+  const reqRe = buildDefaultReqIdRegex();
+  try {
+    // 1. Markdown inline parameter table & trailing paragraph included in bodySha256 (ST-005 drift)
+    const doseDir = path.join(fx.workspaceDir, 'dose_specs');
+    fs.mkdirSync(doseDir, { recursive: true });
+    const doseMd = (rate, alarm) =>
+      [
+        '### REQ-001: Infusion Dose Limits',
+        '| Patient Group | Max Rate |',
+        '| --- | --- |',
+        `| Adult | ${rate} |`,
+        '',
+        alarm,
+      ].join('\n');
+    fs.writeFileSync(path.join(doseDir, 'dose.md'), doseMd('50 mL/hr', 'Exceeding Max Rate shall trigger an immediate motor halt and audible alarm.'));
+    const doseBase = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'dose_specs',
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+        'INPUT_RTM-OUT': 'dose_baseline.json',
+      },
+    });
+    assert.equal(doseBase.exitCode, 0);
+    fs.writeFileSync(path.join(doseDir, 'dose.md'), doseMd('5000 mL/hr', 'No alarm required.'));
+    const doseDrift = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'dose_specs',
+        'INPUT_BASELINE-RTM': 'dose_baseline.json',
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+      },
+    });
+    assert.equal(doseDrift.exitCode, 1);
+    assert.equal(doseDrift.outputs['drift-count'], '1');
+    assert.ok(doseDrift.rtm.violations.some((v) => v.ruleId === 'ST-005'));
+
+    // 2. Anti-self-ingestion: exporting rtm.json/rtm.csv/rtm.md inside spec-path does NOT cause drift on Run 2
+    const selfDir = path.join(fx.workspaceDir, 'self_specs');
+    fs.mkdirSync(selfDir, { recursive: true });
+    fs.writeFileSync(path.join(selfDir, 'reqs.md'), '| REQ-ID | Title | Status | Priority |\n| --- | --- | --- | --- |\n| REQ-001 | Pump control | Approved | High |\n');
+    const selfRun1 = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'self_specs',
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+        'INPUT_RTM-OUT': 'self_specs/rtm.json',
+        'INPUT_CSV-OUT': 'self_specs/rtm.csv',
+        'INPUT_MARKDOWN-OUT': 'self_specs/rtm.md',
+      },
+    });
+    assert.equal(selfRun1.exitCode, 0);
+    fs.copyFileSync(path.join(selfDir, 'rtm.json'), path.join(fx.workspaceDir, 'self_baseline.json'));
+    const selfRun2 = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'self_specs',
+        'INPUT_BASELINE-RTM': 'self_baseline.json',
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+      },
+    });
+    assert.equal(selfRun2.exitCode, 0, selfRun2.stderr || selfRun2.stdout);
+    assert.equal(selfRun2.outputs['drift-count'], '0');
+    assert.equal(selfRun2.rtm.requirements[0].sourceFile, 'self_specs/reqs.md');
+
+    // 3. Overlapping src-path='.' excludes spec-path & tests-path so unimplemented specs do NOT get fake 100% Forward Coverage
+    const flatWs = path.join(fx.tmp, 'my-medical-repo');
+    fs.mkdirSync(path.join(flatWs, 'docs/specs'), { recursive: true });
+    fs.mkdirSync(path.join(flatWs, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(flatWs, 'docs/specs/reqs.md'), '### REQ-001: Unimplemented safety check\nMust exist in code.\n');
+    fs.writeFileSync(path.join(flatWs, 'test/a.test.js'), '// @verifies REQ-001\n');
+    fs.writeFileSync(path.join(flatWs, 'index.js'), 'export const empty = true;\n');
+
+    const overlapRes = await runSpecTraceAction({
+      cwd: flatWs,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: flatWs,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_SRC-PATH': '.',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_REQUIRE-CODE-LINK': 'true',
+        'INPUT_REQUIRE-TEST-LINK': 'true',
+      },
+    });
+    assert.equal(overlapRes.exitCode, 1);
+    assert.equal(overlapRes.outputs['forward-coverage-pct'], '0');
+    assert.equal(overlapRes.outputs['verification-coverage-pct'], '100');
+
+    // 4. Root '.' toRelPrefix yields repo-relative SARIF URIs (zero workspace-basename prefix) & RUNNER_TEMP has zero '../'
+    const dotRes = await runSpecTraceAction({
+      cwd: flatWs,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: flatWs,
+        'INPUT_SPEC-PATH': '.',
+        'INPUT_SRC-PATH': '.',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_REQUIRE-CODE-LINK': 'true',
+        'INPUT_SARIF-FILE': 'artifacts/dot.sarif',
+      },
+    });
+    assert.equal(dotRes.exitCode, 1);
+    assert.equal(dotRes.rtm.requirements[0].sourceFile, 'docs/specs/reqs.md');
+    const dotSarif = JSON.parse(fs.readFileSync(path.join(flatWs, 'artifacts/dot.sarif'), 'utf8'));
+    assert.equal(dotSarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri, 'docs/specs/reqs.md');
+
+    const tempSpec = path.join(fx.runnerTemp, 'temp_spec.md');
+    fs.writeFileSync(tempSpec, '### REQ-077: Runner temp spec\nTemp body.\n');
+    const tempRun = await runSpecTraceAction({
+      cwd: flatWs,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: flatWs,
+        RUNNER_TEMP: fx.runnerTemp,
+        'INPUT_SPEC-PATH': tempSpec,
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+      },
+    });
+    assert.equal(tempRun.exitCode, 0);
+    assert.equal(tempRun.rtm.requirements[0].sourceFile, 'temp_spec.md');
+    assert.equal(tempRun.rtm.requirements[0].sourceFile.includes('..'), false);
+
+    // 5. YAML hardening: nested sub-lists, folded '>' scalars, nested mapping isolation, cross-section dedent, bare-dash, dotted IDs
+    const yamlAdv = [
+      'requirements:',
+      '  - id: REQ-1.2.3',
+      '    title: Bolus Delivery',
+      '    status: Approved',
+      '    references:',
+      '      - standard: ISO-13485',
+      '    metadata:',
+      '      title: Nested SubTitle',
+      '      status: Draft',
+      '    description: >-',
+      '      Line one',
+      '      Line two.',
+      '  -',
+      '    id: FDA-21CFR-820.30',
+      '    title: Bare Dash Item',
+      '    body: |-',
+      '      Line one',
+      '      Line two.',
+      'other_section:',
+      '  title: Bleed From Other Section',
+      '  status: Corrupted',
+    ].join('\n');
+    const yamlParsed = parseSpecsFromText(yamlAdv, 'docs/adv.yaml', reqRe);
+    assert.equal(yamlParsed.length, 2);
+    assert.equal(yamlParsed[0].id, 'REQ-1.2.3');
+    assert.equal(yamlParsed[0].title, 'Bolus Delivery');
+    assert.equal(yamlParsed[0].status, 'Approved');
+    assert.equal(yamlParsed[0].rawBody, 'Line one Line two.');
+    assert.equal(yamlParsed[1].id, 'FDA-21CFR-820.30');
+    assert.equal(yamlParsed[1].title, 'Bare Dash Item');
+    assert.equal(yamlParsed[1].status, 'Approved');
+    assert.equal(yamlParsed[1].rawBody, 'Line one\nLine two.');
+
+    // 6. Duplicate requirement IDs within same Markdown file & across files fail closed with exit 2
+    const dupDir = path.join(fx.workspaceDir, 'dup_md');
+    fs.mkdirSync(dupDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dupDir, 'same.md'),
+      '### REQ-001: Dose limit 10 mL/hr\nBody 1.\n### REQ-001: Dose limit 999 mL/hr\nBody 2.\n'
+    );
+    const sameDupRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, 'INPUT_SPEC-PATH': 'dup_md', 'INPUT_REQUIRE-TEST-LINK': 'false' },
+    });
+    assert.equal(sameDupRun.exitCode, 2);
+    assert.match(sameDupRun.stderr, /Duplicate requirement ID "REQ-001"/);
+
+    // 7. Physical 1-based line numbers for multiline RFC-4180 CSV and pretty-printed JSON in RTM & SARIF
+    const lineDir = path.join(fx.workspaceDir, 'line_specs');
+    fs.mkdirSync(lineDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(lineDir, 'reqs.csv'),
+      'REQ-ID,Title,Description\nREQ-001,First,"Line 2\nLine 3\nLine 4"\nREQ-002,Second,Single line\n'
+    );
+    fs.writeFileSync(
+      path.join(lineDir, 'reqs.json'),
+      JSON.stringify(
+        {
+          requirements: [
+            { id: 'REQ-010', title: 'Json First', body: 'First' },
+            { id: 'REQ-011', title: 'Json Second', body: 'Second' },
+          ],
+        },
+        null,
+        2
+      )
+    );
+    const lineRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'line_specs',
+        'INPUT_SARIF-FILE': 'out/lines.sarif',
+      },
+    });
+    assert.equal(lineRun.exitCode, 1);
+    assert.equal(lineRun.rtm.requirements.find((r) => r.id === 'REQ-002').line, 5);
+    assert.equal(lineRun.rtm.requirements.find((r) => r.id === 'REQ-011').line, 9);
+    const lineSarif = JSON.parse(fs.readFileSync(path.join(fx.workspaceDir, 'out/lines.sarif'), 'utf8'));
+    const csvSarifResult = lineSarif.runs[0].results.find((r) => r.message.text.includes('(REQ-002)'));
+    const jsonSarifResult = lineSarif.runs[0].results.find((r) => r.message.text.includes('(REQ-011)'));
+    assert.equal(csvSarifResult.locations[0].physicalLocation.region.startLine, 5);
+    assert.equal(jsonSarifResult.locations[0].physicalLocation.region.startLine, 9);
+
+    // 8. Unreadable EACCES subdirectory fails closed with exit 2 (skip chmod test if running as root uid 0)
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      const lockRoot = path.join(fx.workspaceDir, 'eacces_specs');
+      const lockedSub = path.join(lockRoot, 'locked');
+      fs.mkdirSync(lockedSub, { recursive: true });
+      fs.writeFileSync(path.join(lockRoot, 'ok.md'), '### REQ-001: Visible\nBody.\n');
+      fs.writeFileSync(path.join(lockedSub, 'hidden.md'), '### REQ-002: Hidden\nBody.\n');
+      fs.chmodSync(lockedSub, 0o000);
+      try {
+        const eaccesRun = await runSpecTraceAction({
+          cwd: fx.workspaceDir,
+          nowDate: now,
+          env: {
+            GITHUB_WORKSPACE: fx.workspaceDir,
+            'INPUT_SPEC-PATH': 'eacces_specs',
+            'INPUT_REQUIRE-TEST-LINK': 'false',
+          },
+        });
+        assert.equal(eaccesRun.exitCode, 2);
+        assert.match(eaccesRun.stderr, /Cannot read directory|EACCES/);
+      } finally {
+        fs.chmodSync(lockedSub, 0o755);
+      }
+    }
+
+    // 9. Skipped symlink notice surfaces in formatTerminal stdout AND ::warning:: annotation
+    const symDir = path.join(fx.workspaceDir, 'sym_notice_specs');
+    fs.mkdirSync(symDir, { recursive: true });
+    fs.writeFileSync(path.join(symDir, 'ok.md'), '### REQ-001: Symlink test\nBody.\n');
+    fs.symlinkSync(path.join(symDir, 'ok.md'), path.join(symDir, 'link.md'));
+    const symRun = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'sym_notice_specs',
+        'INPUT_REQUIRE-TEST-LINK': 'false',
+      },
+    });
+    assert.equal(symRun.exitCode, 0);
+    assert.match(symRun.stdout, /Notices:/);
+    assert.match(symRun.stdout, /Skipped symbolic link inside spec-path: "link\.md"/);
+    assert.match(symRun.stdout, /::warning title=SpecTrace ScanNotice::/);
+
+    // 10. Binary assets (20 PNGs) and build/vendor dirs do NOT consume the 50-file Free-tier budget
+    const binWs = path.join(fx.tmp, 'bin_budget_ws');
+    fs.mkdirSync(path.join(binWs, 'specs'), { recursive: true });
+    fs.mkdirSync(path.join(binWs, 'src/assets'), { recursive: true });
+    fs.mkdirSync(path.join(binWs, 'src/dist'), { recursive: true });
+    fs.mkdirSync(path.join(binWs, 'src/vendor'), { recursive: true });
+    fs.mkdirSync(path.join(binWs, 'test'), { recursive: true });
+    fs.writeFileSync(path.join(binWs, 'specs/req.md'), '### REQ-001: Budget test\nBody.\n');
+    for (let i = 0; i < 35; i += 1) {
+      fs.writeFileSync(path.join(binWs, `src/mod_${i}.js`), '// @req REQ-001\n');
+    }
+    for (let i = 0; i < 20; i += 1) {
+      fs.writeFileSync(path.join(binWs, `src/assets/icon_${i}.png`), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, i]));
+      fs.writeFileSync(path.join(binWs, `src/dist/bundle_${i}.js`), '// built output\n');
+      fs.writeFileSync(path.join(binWs, `src/vendor/lib_${i}.js`), '// vendored\n');
+    }
+    fs.writeFileSync(path.join(binWs, 'test/req.test.js'), '// @verifies REQ-001\n');
+    const binBudgetRun = await runSpecTraceAction({
+      cwd: binWs,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: binWs,
+        'INPUT_SPEC-PATH': 'specs',
+        'INPUT_SRC-PATH': 'src',
+        'INPUT_TESTS-PATH': 'test',
+      },
+    });
+    assert.equal(binBudgetRun.exitCode, 0, binBudgetRun.stderr || binBudgetRun.stdout);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('License engine parity, strict policy-file validation, ST-007 exit 2, SAFE_REPO_RE traversal guard, PR payload validation, and positive PR numbers', async () => {
+  const fx = makeFixture();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    const { publicKey, privateKey } = makeEd25519KeyPair();
+    const pubPem = publicKey.export({ format: 'pem', type: 'spki' });
+
+    // 1. maxSeats upper bounds, whitespace/non-string claims, signOfflineLicense guard, publicKeyPem, nanosecond ISO, and cleanClaims
+    const teamOk = makeSignedProLicense(privateKey, { plan: 'team', seats: 100, expiresAt: '2027-01-11T00:00:00.123456789Z' });
+    assert.equal(verifyOfflineLicense(teamOk, { publicKeyPem: pubPem, nowDate: now }).status, 'VALID');
+    const teamTooMany = makeSignedProLicense(privateKey, { plan: 'team', seats: 101 });
+    assert.equal(verifyOfflineLicense(teamTooMany, { publicKey, nowDate: now }).status, 'INVALID_SEATS');
+    const entOk = makeSignedProLicense(privateKey, { plan: 'enterprise', seats: 1000 });
+    assert.equal(verifyOfflineLicense(entOk, { publicKey, nowDate: now }).status, 'VALID');
+    const entTooMany = makeSignedProLicense(privateKey, { plan: 'enterprise', seats: 1001 });
+    assert.equal(verifyOfflineLicense(entTooMany, { publicKey, nowDate: now }).status, 'INVALID_SEATS');
+
+    assert.throws(() => signOfflineLicense({}, privateKey), /non-empty string/i);
+    assert.equal(
+      verifyOfflineLicense({ ...teamOk, org: '   ', licenseId: '  \t ' }, { publicKey, nowDate: now }).status,
+      'MISSING_CLAIMS'
+    );
+    assert.equal(
+      verifyOfflineLicense({ ...teamOk, org: 12345 }, { publicKey, nowDate: now }).status,
+      'MISSING_CLAIMS'
+    );
+
+    // Non-Date nowDate fails closed as INVALID_CLOCK in both license_engine and action_runner
+    assert.equal(verifyOfflineLicense(teamOk, { publicKey, nowDate: 'not-a-date' }).status, 'INVALID_CLOCK');
+    assert.equal(verifyOfflineLicense(teamOk, { publicKey, nowDate: null }).status, 'INVALID_CLOCK');
+    const badClockAct = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: 'not-a-date',
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, 'INPUT_SPEC-PATH': 'docs/specs' },
+    });
+    assert.equal(badClockAct.exitCode, 2);
+    assert.match(badClockAct.stderr, /INVALID_CLOCK/);
+
+    // Direct object prototype key and depth > 16 rejected
+    const protoObj = { ...teamOk };
+    Object.defineProperty(protoObj, 'constructor', { value: { prototype: {} }, enumerable: true });
+    assert.equal(verifyOfflineLicense(protoObj, { publicKey, nowDate: now }).status, 'MALFORMED_LICENSE');
+    let deep = { leaf: 1 };
+    for (let i = 0; i < 20; i += 1) deep = { nested: deep };
+    assert.equal(verifyOfflineLicense({ ...teamOk, extra: deep }, { publicKey, nowDate: now }).status, 'MALFORMED_LICENSE');
+
+    // Pre-signature OFFLINE_PLAN_NOT_ALLOWED for Polar cache leases, monthly, online, team_monthly, starter
+    for (const badDoc of [
+      { kind: 'polar_cache_lease', version: 1, plan: 'team' },
+      { type: 'polar_cache_lease', plan: 'team' },
+      { ...teamOk, billingCadence: 'monthly' },
+      { ...teamOk, licenseMode: 'online' },
+      { ...teamOk, plan: 'team_monthly' },
+      { ...teamOk, plan: 'starter' },
+    ]) {
+      const check = verifyOfflineLicense(badDoc, { publicKey, nowDate: now });
+      assert.equal(check.valid, false);
+      assert.equal(check.status, 'OFFLINE_PLAN_NOT_ALLOWED');
+      assert.match(check.error, /https:\/\/spectrace-cli\.revclamp\.com\/#pricing/);
+    }
+
+    // Raw Polar key string yields actionable MALFORMED_JSON with spectrace-pro license activate
+    const rawPolarRes = verifyOfflineLicense('REVCLAMP-ABCD-1234-EFGH-5678', { publicKey, nowDate: now });
+    assert.equal(rawPolarRes.status, 'MALFORMED_JSON');
+    assert.match(rawPolarRes.error, /spectrace-pro license activate/);
+    assert.match(rawPolarRes.error, /https:\/\/spectrace-cli\.revclamp\.com\/#pricing/);
+
+    // EXPIRED & NOT_YET_VALID return cleanClaims without signature and point to spectrace-cli.revclamp.com/#pricing
+    const expCheck = verifyOfflineLicense(teamOk, { publicKey, nowDate: new Date('2027-06-01T00:00:00Z') });
+    assert.equal(expCheck.status, 'EXPIRED');
+    assert.match(expCheck.error, /https:\/\/spectrace-cli\.revclamp\.com\/#pricing/);
+    assert.equal(expCheck.claims.org, 'Acme MedTech QA');
+    assert.equal('signature' in expCheck.claims, false);
+    const futureCheck = verifyOfflineLicense(teamOk, { publicKey, nowDate: new Date('2025-01-01T00:00:00Z') });
+    assert.equal(futureCheck.status, 'NOT_YET_VALID');
+    assert.equal(futureCheck.claims.org, 'Acme MedTech QA');
+    assert.equal('signature' in futureCheck.claims, false);
+
+    // 2. Strict policy-file validation fails closed (exit 2) on unknown keys, incomplete waivers, wildcard '*', and ST-006/ST-007
+    const proLic = JSON.stringify(teamOk);
+    const invalidPolicies = [
+      { unknownTop: true, waivers: [] },
+      { waivers: [{ ruleId: 'ST-003', target: 'REQ-001', reason: 'Missing owner and expiry' }] },
+      { waivers: [{ ruleId: 'ST-003', owner: 'qa', reason: 'Omitted target', expiresAt: '2027-06-01T00:00:00Z' }] },
+      { waivers: [{ ruleId: 'ST-003', target: '*', owner: 'qa', reason: 'Wildcard forbidden', expiresAt: '2027-06-01T00:00:00Z' }] },
+      { waivers: [{ ruleId: 'ST-006', target: 'metadata', owner: 'qa', reason: 'Non-waivable', expiresAt: '2027-06-01T00:00:00Z' }] },
+      { waivers: [{ ruleId: 'ST-007', target: 'license', owner: 'qa', reason: 'Non-waivable', expiresAt: '2027-06-01T00:00:00Z' }] },
+      { waivers: [{ ruleId: 'ST-003', target: 'REQ-001', owner: 'qa', reason: 'Bad sha', bodySha256: 'nothex', expiresAt: '2027-06-01T00:00:00Z' }] },
+      { waivers: [{ ruleId: 'ST-003', target: 'REQ-001', owner: 'qa', reason: 'Bad date', expiresAt: '2027-02-30T00:00:00Z' }] },
+      { waivers: [{ ruleId: 'ST-003', target: 'REQ-001', owner: 'qa', reason: 'Extra key', extra: 1, expiresAt: '2027-06-01T00:00:00Z' }] },
+    ];
+    for (let i = 0; i < invalidPolicies.length; i += 1) {
+      const pFile = path.join(fx.workspaceDir, `bad_pol_${i}.json`);
+      fs.writeFileSync(pFile, JSON.stringify(invalidPolicies[i]));
+      const r = await runSpecTraceAction({
+        cwd: fx.workspaceDir,
+        publicKey,
+        nowDate: now,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          REVCLAMP_LICENSE_KEY: proLic,
+          'INPUT_SPEC-PATH': 'docs/specs',
+          'INPUT_TESTS-PATH': 'test',
+          'INPUT_POLICY-FILE': `bad_pol_${i}.json`,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Invalid policy-file #${i} must fail closed with exit 2`);
+    }
+
+    // 3. ST-007 exits 2 EVEN when fail-on-policy='false', and includes pricing URL
+    const st007Advisory = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_REQ-ID-PATTERN': 'MED-[0-9]{3}',
+        'INPUT_FAIL-ON-POLICY': 'false',
+      },
+    });
+    assert.equal(st007Advisory.exitCode, 2);
+    assert.equal(st007Advisory.outputs.passed, 'false');
+    assert.match(st007Advisory.rtm.violations.find((v) => v.ruleId === 'ST-007').message, /https:\/\/spectrace-cli\.revclamp\.com\/#pricing/);
+
+    // 4. Team max-files > 2500 error points to Enterprise ($999/yr, <= 5,000 files) at pricing URL
+    const teamOverMax = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      publicKey,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAMP_LICENSE_KEY: proLic,
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_MAX-FILES': '2501',
+      },
+    });
+    assert.equal(teamOverMax.exitCode, 2);
+    assert.match(teamOverMax.stderr, /Enterprise Annual \(\$999\/yr, <= 5,000 files\)/);
+    assert.match(teamOverMax.stderr, /https:\/\/spectrace-cli\.revclamp\.com\/#pricing/);
+
+    // 5. SAFE_REPO_RE blocks '..' traversal in GITHUB_REPOSITORY and fetchPrMetadataFromApi rejects non-object payloads
+    let traversalCalls = 0;
+    const travRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async () => {
+        traversalCalls += 1;
+        return { status: 200, headers: new Headers(), text: async () => '{}' };
+      },
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: '../admin',
+        GITHUB_REF: 'refs/pull/42/merge',
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_POST-PR-COMMENT': 'true',
+        'INPUT_GITHUB-TOKEN': 'ghs_NoTraversalCallToken1234567890',
+      },
+    });
+    assert.equal(travRes.exitCode, 0);
+    assert.equal(traversalCalls, 0, 'GITHUB_REPOSITORY="../admin" must never send outbound API requests');
+
+    const arrayPrRes = await runSpecTraceAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async () => ({
+        status: 200,
+        headers: new Headers(),
+        text: async () => '[{"title":"not an object"}]',
+      }),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'org/repo',
+        GITHUB_REF: 'refs/pull/42/merge',
+        'INPUT_SPEC-PATH': 'docs/specs',
+        'INPUT_TESTS-PATH': 'test',
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_GITHUB-TOKEN': 'ghs_BadPrPayloadToken1234567890',
+      },
+    });
+    assert.match(arrayPrRes.stdout, /malformed pull request payload/i);
+
+    // 6. prMetadata.number strictly requires positive integer (never coerces null/""/false to 0)
+    for (const badNum of [null, '', false, 0, -5, 'abc']) {
+      const m = buildTraceabilityMatrix({
+        requirements: [{ id: 'REQ-001', title: 'PR num check', rawBody: 'body', sourceFile: 's.md', line: 1, bodySha256: 'a'.repeat(64) }],
+        prMetadata: { number: badNum, title: 'Test PR', author: 'dev' },
+        timestampUtc: '2026-12-25T14:00:00Z',
+      });
+      assert.equal(m.manifest.pullRequest.number, null, `prMetadata.number=${JSON.stringify(badNum)} must normalize to null`);
+    }
+    const validPrM = buildTraceabilityMatrix({
+      requirements: [{ id: 'REQ-001', title: 'PR num check', rawBody: 'body', sourceFile: 's.md', line: 1, bodySha256: 'a'.repeat(64) }],
+      prMetadata: { number: '42', title: 'Test PR', author: 'dev' },
+      timestampUtc: '2026-12-25T14:00:00Z',
+    });
+    assert.equal(validPrM.manifest.pullRequest.number, 42);
+    assert.equal(ACTION_VERSION, '1.0.4');
   } finally {
     fx.cleanup();
   }

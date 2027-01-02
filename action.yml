@@ -7,7 +7,7 @@ branding:
 
 inputs:
   spec-path:
-    description: 'Specification file or directory (.md, .json, .yaml, .yml, .csv) containing requirement definitions (REQ-001, SPEC-12, SRS-104, USER-10, FDA-21CFR-820, ISO-13485).'
+    description: 'Specification file or directory (.md, .json, .yaml, .yml, .csv) containing requirement definitions (REQ-001, REQ-1.2.3, SPEC-12, SRS-104, USER-10, FDA-21CFR-820.30, ISO-13485-4).'
     required: true
   src-path:
     description: 'Optional source code file or directory scanned for forward implementation links (@req REQ-001 or REQ-001).'
@@ -78,11 +78,11 @@ inputs:
     required: false
     default: ''
   policy-file:
-    description: 'Optional org SHA-256 waiver/policy JSON file (requires Team or Enterprise offline .lic).'
+    description: 'Optional org SHA-256 waiver/policy JSON file ({ waivers: [{ ruleId, target, owner, reason, expiresAt, bodySha256? }] }; requires Team Annual or Enterprise Annual offline .lic).'
     required: false
     default: ''
   signing-key-file:
-    description: 'Optional Pro org Ed25519 private key file to sign canonical RTM (requires Pro offline .lic; never logged).'
+    description: 'Optional Pro org Ed25519 private key file (PKCS#8 PEM or OKP Ed25519 JWK JSON) to sign canonical RTM (requires Pro offline .lic; never logged).'
     required: false
     default: ''
   write-summary:
@@ -90,11 +90,11 @@ inputs:
     required: false
     default: 'true'
   license-key:
-    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team Annual ($399/yr) or Enterprise Annual ($999/yr) fleet runs (Team Monthly $39/mo online cache leases do not unlock Action Pro offline mode; or pass via REVCLAVE_LICENSE_KEY / SPECTRACE_LICENSE_JSON; masked immediately via ::add-mask::).'
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team Annual ($399/yr) or Enterprise Annual ($999/yr) fleet runs (Team Monthly $39/mo online cache leases are CLI-only and do not unlock Action Pro offline mode; or pass via REVCLAMP_LICENSE_KEY / legacy REVCLAVE_LICENSE_KEY / SPECTRACE_LICENSE_JSON; masked immediately via ::add-mask::).'
     required: false
     default: ''
   license-file:
-    description: 'Optional path to offline Ed25519 .lic file (Team Annual $399/yr or Enterprise Annual $999/yr only; Team Monthly $39/mo online cache leases are not supported; strictly inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    description: 'Optional path to offline Ed25519 .lic file (Team Annual $399/yr or Enterprise Annual $999/yr only; Team Monthly $39/mo online cache leases are CLI-only; strictly inside GITHUB_WORKSPACE or RUNNER_TEMP).'
     required: false
     default: ''
   fetch-pr-metadata:
